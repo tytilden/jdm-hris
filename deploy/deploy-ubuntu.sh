@@ -148,14 +148,17 @@ chown -R "${APP_USER}:${APP_USER}" "${DATA_DIR}"
 chmod 750 "${DATA_DIR}" "${BACKUP_DIR}" "${ENV_DIR}"
 
 echo "==> [3/8] Deploying application source to ${APP_DIR}..."
+git config --global --add safe.directory "${APP_DIR}" || true
 if [[ -n "${REPO_URL}" ]]; then
   if [[ -d "${APP_DIR}/.git" ]]; then
+    git -C "${APP_DIR}" config --global --add safe.directory "${APP_DIR}" || true
     git -C "${APP_DIR}" fetch --all
     git -C "${APP_DIR}" checkout "${BRANCH}"
     git -C "${APP_DIR}" pull --ff-only origin "${BRANCH}"
   else
     rm -rf "${APP_DIR}"
     git clone --branch "${BRANCH}" "${REPO_URL}" "${APP_DIR}"
+    git -C "${APP_DIR}" config --global --add safe.directory "${APP_DIR}" || true
   fi
 else
   SCRIPT_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -327,7 +330,7 @@ cp -a "${ENV_DIR}/.env" "${TMP_STAGE}/env.bak"
 
 TAR_FILE="${TMP_STAGE}/jdm-hris-${STAMP}.tar.gz"
 ENC_FILE="${BACKUP_DIR}/jdm-hris-${STAMP}.tar.gz.enc"
-tar -czf "${TAR_FILE}" -C "${TMP_STAGE}" .
+tar --warning=no-file-changed -czf "${TAR_FILE}" -C "${TMP_STAGE}" .
 openssl enc -aes-256-cbc -salt -pbkdf2 -pass "file:${ENV_DIR}/backup.key" -in "${TAR_FILE}" -out "${ENC_FILE}"
 chmod 600 "${ENC_FILE}"
 

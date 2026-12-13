@@ -57,6 +57,7 @@ rollback() {
 }
 
 echo "==> [2/5] Fetching and pulling updates from GitHub (${BRANCH})..."
+git -C "${APP_DIR}" config --global --add safe.directory "${APP_DIR}" || true
 git -C "${APP_DIR}" fetch origin "${BRANCH}"
 git -C "${APP_DIR}" checkout "${BRANCH}"
 git -C "${APP_DIR}" pull --ff-only origin "${BRANCH}"
