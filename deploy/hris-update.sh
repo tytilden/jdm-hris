@@ -15,6 +15,8 @@ fi
 APP_NAME="jdm-hris"
 APP_USER="jdmhris"
 APP_DIR="/opt/jdm-hris"
+
+git config --global --add safe.directory "${APP_DIR}" || true
 ENV_FILE="/etc/jdm-hris/.env"
 BRANCH="${1:-main}"
 
@@ -87,7 +89,6 @@ rollback() {
 }
 
 echo "==> [2/5] Fetching and pulling updates from GitHub (${BRANCH})..."
-git -C "${APP_DIR}" config --global --add safe.directory "${APP_DIR}" || true
 git -C "${APP_DIR}" fetch origin "${BRANCH}"
 git -C "${APP_DIR}" checkout "${BRANCH}"
 git -C "${APP_DIR}" pull --ff-only origin "${BRANCH}"
