@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, downloadApplicantResume, fileToBase64 } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   ApplicantProfileRecord,
   AuthUser,
@@ -136,6 +137,11 @@ export function RecruitingModule({
   const [convertStartDate, setConvertStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [convertSendOffer, setConvertSendOffer] = useState(true);
   const [confirmWithdrawId, setConfirmWithdrawId] = useState<string | null>(null);
+
+  useEscapeKey(() => setApplyJob(null), Boolean(applyJob));
+  useEscapeKey(() => setShowJobModal(false), showJobModal);
+  useEscapeKey(() => setInspectApp(null), Boolean(inspectApp));
+  useEscapeKey(() => setConvertApp(null), Boolean(convertApp));
 
   const loadJobsAndApps = useCallback(async () => {
     setLoading(true);

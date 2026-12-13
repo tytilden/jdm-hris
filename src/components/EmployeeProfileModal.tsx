@@ -22,6 +22,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { apiFetch, downloadVaultDocument } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   AuthUser,
   EmployeeAssociation,
@@ -168,6 +169,8 @@ export function EmployeeProfileModal({
   useEffect(() => {
     void loadFullProfile();
   }, [loadFullProfile]);
+
+  useEscapeKey(onClose);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();

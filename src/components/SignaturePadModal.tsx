@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, FileSignature, Printer, ShieldCheck, X, XCircle } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type { EsignRequestRecord, EsignVerificationResult } from '../types.ts';
 import { SignatureCapture, type SignaturePayload } from './SignatureCapture.tsx';
 
@@ -27,6 +28,8 @@ export function SignaturePadModal({
   const [declineReason, setDeclineReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEscapeKey(onClose);
 
   const handleSign = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -177,6 +180,8 @@ export function EsignCertificateModal({ request, onClose }: EsignCertificateModa
   const [verification, setVerification] = useState<EsignVerificationResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  useEscapeKey(onClose);
 
   useEffect(() => {
     let active = true;

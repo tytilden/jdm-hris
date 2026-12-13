@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   AuthUser,
   CustomFormRecord,
@@ -146,6 +147,10 @@ export function WorkflowsModule({ user, lookups, onLookupsChanged }: WorkflowsMo
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEscapeKey(() => setShowModal(false), showModal);
+  useEscapeKey(() => setEditingWf(null), Boolean(editingWf));
+  useEscapeKey(() => setStepFormTarget(null), Boolean(stepFormTarget));
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

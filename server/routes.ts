@@ -629,8 +629,8 @@ export function registerApiRoutes(app: Express): void {
           .prepare(
             `SELECT id, title, doc_category, document_text, payload_sha256, signer_user_id, signer_name, signer_email,
                     employee_id, workflow_id, workflow_step_id, form_submission_id, job_application_id,
-                    requested_by_email, status, signed_name, signed_at, signer_ip, signature_mode,
-                    signature_data_url, seal_hmac, created_at, updated_at
+                    requested_by_email, status, signature_mode, signed_name, consent_accepted,
+                    signed_at, signer_ip, seal_hmac, decline_reason, vault_document_id, created_at, updated_at
              FROM esign_requests
              WHERE employee_id = ?
              ORDER BY created_at DESC`,

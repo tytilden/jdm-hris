@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, downloadVaultDocument } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   AuthUser,
   CustomFormRecord,
@@ -100,6 +101,10 @@ export function FormsAndEsignModule({ user, lookups }: FormsAndEsignModuleProps)
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEscapeKey(() => setShowSendModal(false), showSendModal);
+  useEscapeKey(() => setActiveForm(null), Boolean(activeForm));
+  useEscapeKey(() => setInspectSubmission(null), Boolean(inspectSubmission));
 
   const handleLoadLetterIntoSend = async (empId: string, tplId: string) => {
     if (!empId || !tplId) return;

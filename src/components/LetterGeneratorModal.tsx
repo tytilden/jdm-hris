@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { FileText, Printer, Download, Lock, X, FileSignature } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type { EmployeeRecord, LetterTemplateRecord } from '../types.ts';
 
 interface LetterGeneratorModalProps {
@@ -41,6 +42,8 @@ export function LetterGeneratorModal({
   const [sendingEsign, setSendingEsign] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  useEscapeKey(onClose);
 
   useEffect(() => {
     if (!employeeId && employees.length > 0) setEmployeeId(employees[0].id);

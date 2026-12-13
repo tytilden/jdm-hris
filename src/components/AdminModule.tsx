@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   AccountInviteRecord,
   AuditLogRow,
@@ -304,6 +305,8 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
     setOktaDiscoveryResult(null);
     setSmtpTestResult(null);
   }, [subTab]);
+
+  useEscapeKey(() => setEditingUserId(null), Boolean(editingUserId));
 
   const canConfig = user.permissions.includes('admin:config');
   const canManageForms = canConfig || user.permissions.includes('forms:manage');

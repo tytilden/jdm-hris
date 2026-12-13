@@ -14,6 +14,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type { AuthUser, EmployeeRecord, LookupsData } from '../types.ts';
 import { LetterGeneratorModal } from './LetterGeneratorModal.tsx';
 import { EmployeeProfileModal } from './EmployeeProfileModal.tsx';
@@ -145,6 +146,12 @@ export function DirectoryModule({
   useEffect(() => {
     loadEmployees();
   }, [loadEmployees]);
+
+  useEscapeKey(() => {
+    setSelected(null);
+    setEditMode(false);
+  }, Boolean(selected));
+  useEscapeKey(() => setShowCreate(false), showCreate);
 
   const openDetail = async (emp: EmployeeRecord) => {
     setSelected(emp);
