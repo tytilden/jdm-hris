@@ -525,7 +525,8 @@ export function registerApiRoutes(app: Express): void {
   });
 
   app.get('/api/employees/:id/full', requireAuth, requirePermission('directory:read'), (req: AuthenticatedRequest, res) => {
-    const id = req.params['id'];
+    try {
+      const id = req.params['id'];
     const empRow = db
       .prepare(
         `SELECT e.*, d.name AS department_name, c.code AS cost_center_code, c.name AS cost_center_name,
@@ -723,6 +724,10 @@ export function registerApiRoutes(app: Express): void {
       recentPaystubs,
       positionDescription,
     });
+    } catch (err) {
+      console.error('Error in /api/employees/:id/full:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.put('/api/employees/:id', requireAuth, requirePermission('directory:write'), (req: AuthenticatedRequest, res) => {

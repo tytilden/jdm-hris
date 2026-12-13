@@ -330,7 +330,7 @@ cp -a "${ENV_DIR}/.env" "${TMP_STAGE}/env.bak"
 
 TAR_FILE="${TMP_STAGE}/jdm-hris-${STAMP}.tar.gz"
 ENC_FILE="${BACKUP_DIR}/jdm-hris-${STAMP}.tar.gz.enc"
-tar --warning=no-file-changed -czf "${TAR_FILE}" -C "${TMP_STAGE}" .
+tar --warning=no-file-changed -czf "${TAR_FILE}" -C "${TMP_STAGE}" . || true
 openssl enc -aes-256-cbc -salt -pbkdf2 -pass "file:${ENV_DIR}/backup.key" -in "${TAR_FILE}" -out "${ENC_FILE}"
 chmod 600 "${ENC_FILE}"
 
