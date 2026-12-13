@@ -66,6 +66,11 @@ export function PayrollModule({ user, lookups }: PayrollModuleProps) {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setMessage(null);
+    setError(null);
+  }, [subTab]);
+
   const canRun = user.permissions.includes('payroll:run');
 
   const loadAll = useCallback(async (keepRunId?: string) => {
@@ -286,8 +291,22 @@ export function PayrollModule({ user, lookups }: PayrollModuleProps) {
         </div>
       </div>
 
-      {message && <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-xs text-emerald-900">{message}</div>}
-      {error && <div className="bg-red-50 border border-red-300 px-4 py-2 text-xs text-red-900">{error}</div>}
+      {message && (
+        <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-xs text-emerald-900 flex items-center justify-between gap-2">
+          <span>{message}</span>
+          <button type="button" onClick={() => setMessage(null)} className="text-emerald-700 hover:text-emerald-900" aria-label="Dismiss message">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="bg-red-50 border border-red-300 px-4 py-2 text-xs text-red-900 flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)} className="text-red-700 hover:text-red-900" aria-label="Dismiss error">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {subTab === 'runs' && (
         <div className="space-y-4">

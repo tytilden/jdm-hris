@@ -1,12 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Search, Eye, EyeOff, Link2, Trash2, X, Network, Table as TableIcon, FileText } from 'lucide-react';
+import {
+  Plus,
+  Search,
+  Eye,
+  EyeOff,
+  Link2,
+  Trash2,
+  X,
+  Network,
+  Table as TableIcon,
+  FileText,
+  Maximize2,
+  Lock,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { AuthUser, EmployeeRecord, LookupsData } from '../types.ts';
 import { LetterGeneratorModal } from './LetterGeneratorModal.tsx';
+import { EmployeeProfileModal } from './EmployeeProfileModal.tsx';
+import { JobTitleSelect } from './JobTitleSelect.tsx';
 
 interface DirectoryModuleProps {
   user: AuthUser;
   lookups: LookupsData | null;
+  onLookupsChanged?: () => Promise<void> | void;
+  onImpersonateUser?: (userId: string) => Promise<void> | void;
 }
 
 interface AssociationRow {
@@ -64,7 +81,12 @@ function OrgTreeNode({
   );
 }
 
-export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
+export function DirectoryModule({
+  user,
+  lookups,
+  onLookupsChanged,
+  onImpersonateUser,
+}: DirectoryModuleProps) {
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -74,8 +96,9 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
   const [deptFilter, setDeptFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
-  // Selected employee drawer
+  // Selected employee drawer & Full 360 Profile modal
   const [selected, setSelected] = useState<EmployeeRecord | null>(null);
+  const [profileModalId, setProfileModalId] = useState<string | null>(null);
   const [revealedPii, setRevealedPii] = useState<{
     ssn: string | null;
     bank_name: string | null;
@@ -87,6 +110,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
   const [assocTargetEmpId, setAssocTargetEmpId] = useState('');
   const [assocLabel, setAssocLabel] = useState('');
   const [assocNotes, setAssocNotes] = useState('');
+  const [editingAssocId, setEditingAssocId] = useState<string | null>(null);
 
   // Edit employee inside drawer
   const [editMode, setEditMode] = useState(false);
@@ -101,6 +125,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
   const [letterTargetId, setLetterTargetId] = useState<string | null>(null);
 
   const canWrite = user.permissions.includes('directory:write');
+  const isAdmin = user.permissions.includes('admin:config');
   const canReadPii = user.permissions.includes('pii:read');
   const canVaultWrite = user.permissions.includes('vault:write');
 
@@ -109,6 +134,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
     try {
       const list = await apiFetch<EmployeeRecord[]>('/api/employees');
       setEmployees(list);
+      setSelected((prev) => (prev ? list.find((x) => x.id === prev.id) || null : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load directory');
     } finally {
@@ -124,16 +150,25 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
     setSelected(emp);
     setRevealedPii(null);
     setEditMode(false);
+    setEditingAssocId(null);
     setEditForm({
+      employee_number: emp.employee_number,
       first_name: emp.first_name,
       last_name: emp.last_name,
+      work_email: emp.work_email,
+      personal_email: emp.personal_email || '',
+      phone: emp.phone || '',
+      address_line1: emp.address_line1 || '',
+      city: emp.city || '',
+      state: emp.state || '',
+      postal_code: emp.postal_code || '',
       job_title: emp.job_title || '',
       department_id: emp.department_id || '',
       cost_center_id: emp.cost_center_id || '',
       classification_id: emp.classification_id || '',
       manager_id: emp.manager_id || '',
       employment_status: emp.employment_status,
-      phone: emp.phone || '',
+      hire_date: emp.hire_date || '',
       custom_fields: { ...emp.custom_fields },
     });
     try {
@@ -196,9 +231,13 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
     if (!selected) return;
     setError(null);
     try {
+      const payload = { ...editForm };
+      if (!isAdmin) {
+        delete payload['employee_number'];
+      }
       await apiFetch(`/api/employees/${encodeURIComponent(selected.id)}`, {
         method: 'PUT',
-        body: JSON.stringify(editForm),
+        body: JSON.stringify(payload),
       });
       setEditMode(false);
       await loadEmployees();
@@ -231,22 +270,37 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
   const handleAddAssociation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected || !assocTypeId || !assocLabel.trim()) return;
+    setError(null);
     try {
-      await apiFetch(`/api/employees/${encodeURIComponent(selected.id)}/associations`, {
-        method: 'POST',
-        body: JSON.stringify({
-          association_type_id: assocTypeId,
-          target_employee_id: assocTargetEmpId || null,
-          target_label: assocLabel,
-          notes: assocNotes,
-        }),
-      });
+      if (editingAssocId) {
+        await apiFetch(`/api/associations/${encodeURIComponent(editingAssocId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            association_type_id: assocTypeId,
+            target_employee_id: assocTargetEmpId || null,
+            target_label: assocLabel,
+            notes: assocNotes,
+          }),
+        });
+      } else {
+        await apiFetch(`/api/employees/${encodeURIComponent(selected.id)}/associations`, {
+          method: 'POST',
+          body: JSON.stringify({
+            association_type_id: assocTypeId,
+            target_employee_id: assocTargetEmpId || null,
+            target_label: assocLabel,
+            notes: assocNotes,
+          }),
+        });
+      }
+      setEditingAssocId(null);
+      setAssocTargetEmpId('');
       setAssocLabel('');
       setAssocNotes('');
       const assoc = await apiFetch<AssociationRow[]>(`/api/employees/${encodeURIComponent(selected.id)}/associations`);
       setAssociations(assoc);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add association');
+      setError(err instanceof Error ? err.message : 'Failed to save association');
     }
   };
 
@@ -368,6 +422,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                       <th className="py-2 px-3 font-semibold">Dept / Cost Center</th>
                       <th className="py-2 px-3 font-semibold">Classification</th>
                       <th className="py-2 px-3 font-semibold">Status</th>
+                      <th className="py-2 px-3 font-semibold text-right">Profile</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E2E8F0]">
@@ -395,6 +450,19 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                         </td>
                         <td className="py-2.5 px-3 text-[#374151]">{emp.classification_name || '—'}</td>
                         <td className="py-2.5 px-3 font-mono text-[#111827]">{emp.employment_status}</td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setProfileModalId(emp.id);
+                            }}
+                            className="px-2 py-1 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[#1D4E89] font-semibold inline-flex items-center gap-1"
+                          >
+                            <Maximize2 className="w-3 h-3" />
+                            <span>360° View</span>
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -426,7 +494,15 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                   {selected.first_name} {selected.last_name} ({selected.employee_number})
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setProfileModalId(selected.id)}
+                  className="px-2 py-0.5 bg-[#1D4E89] border border-white/30 text-[11px] font-semibold hover:bg-[#2563A8] flex items-center gap-1"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Full 360°</span>
+                </button>
                 {(lookups?.letterTemplates.length || 0) > 0 && (
                   <button
                     type="button"
@@ -434,7 +510,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                     className="px-2 py-0.5 border border-slate-400 text-[11px] hover:bg-[#1E3A61] flex items-center gap-1"
                   >
                     <FileText className="w-3 h-3" />
-                    <span>Letter / Form</span>
+                    <span>Letter</span>
                   </button>
                 )}
                 {canWrite && (
@@ -443,7 +519,7 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                     onClick={() => setEditMode(!editMode)}
                     className="px-2 py-0.5 border border-slate-400 text-[11px] hover:bg-[#1E3A61]"
                   >
-                    {editMode ? 'Cancel Edit' : 'Edit'}
+                    {editMode ? 'Cancel' : 'Edit'}
                   </button>
                 )}
                 <button type="button" onClick={() => setSelected(null)} aria-label="Close detail">
@@ -454,6 +530,38 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
 
             {editMode ? (
               <form onSubmit={handleSaveEdit} className="p-4 space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block font-medium mb-1 flex items-center gap-1">
+                      <span>Employee ID #</span>
+                      {isAdmin ? (
+                        <span className="text-[10px] font-mono text-amber-800 bg-amber-50 border border-amber-300 px-1">
+                          ADMIN
+                        </span>
+                      ) : (
+                        <Lock className="w-3 h-3 text-[#4B5563]" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={!isAdmin}
+                      value={String(editForm['employee_number'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, employee_number: e.target.value })}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] font-mono disabled:bg-[#F6F8FA] disabled:text-[#4B5563]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Work Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={String(editForm['work_email'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, work_email: e.target.value })}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] font-mono"
+                    />
+                  </div>
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label className="block font-medium mb-1">First Name</label>
@@ -476,31 +584,97 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                     />
                   </div>
                 </div>
+                <div>
+                  <label className="block font-medium mb-1">Standardized Job Title</label>
+                  <JobTitleSelect
+                    value={String(editForm['job_title'] || '')}
+                    onChange={(val, rec) =>
+                      setEditForm({
+                        ...editForm,
+                        job_title: val,
+                        ...(rec?.department_id && !editForm['department_id'] ? { department_id: rec.department_id } : {}),
+                      })
+                    }
+                    lookups={lookups}
+                    user={user}
+                    onLookupsChanged={onLookupsChanged}
+                    defaultDepartmentId={String(editForm['department_id'] || '')}
+                  />
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block font-medium mb-1">Job Title</label>
+                    <label className="block font-medium mb-1">Personal Email</label>
                     <input
-                      type="text"
-                      list="dir-job-titles"
-                      value={String(editForm['job_title'] || '')}
-                      onChange={(e) => setEditForm({ ...editForm, job_title: e.target.value })}
+                      type="email"
+                      value={String(editForm['personal_email'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, personal_email: e.target.value })}
                       className="w-full h-8 px-2 border border-[#CBD5E1]"
                     />
                   </div>
                   <div>
-                    <label className="block font-medium mb-1">Status</label>
-                    <select
-                      value={String(editForm['employment_status'] || 'active')}
-                      onChange={(e) => setEditForm({ ...editForm, employment_status: e.target.value })}
-                      className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
-                    >
-                      <option value="active">active</option>
-                      <option value="onboarding">onboarding</option>
-                      <option value="volunteer">volunteer (unpaid)</option>
-                      <option value="inactive">inactive</option>
-                      <option value="terminated">terminated</option>
-                    </select>
+                    <label className="block font-medium mb-1">Phone</label>
+                    <input
+                      type="tel"
+                      value={String(editForm['phone'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
+                      className="w-full h-8 px-2 border border-[#CBD5E1]"
+                    />
                   </div>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  <div className="col-span-2">
+                    <label className="block font-medium mb-1">Street Address</label>
+                    <input
+                      type="text"
+                      value={String(editForm['address_line1'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, address_line1: e.target.value })}
+                      className="w-full h-8 px-2 border border-[#CBD5E1]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">City</label>
+                    <input
+                      type="text"
+                      value={String(editForm['city'] || '')}
+                      onChange={(e) => setEditForm({ ...editForm, city: e.target.value })}
+                      className="w-full h-8 px-2 border border-[#CBD5E1]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <div>
+                      <label className="block font-medium mb-1">St</label>
+                      <input
+                        type="text"
+                        maxLength={2}
+                        value={String(editForm['state'] || '')}
+                        onChange={(e) => setEditForm({ ...editForm, state: e.target.value.toUpperCase() })}
+                        className="w-full h-8 px-1.5 border border-[#CBD5E1] font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium mb-1">ZIP</label>
+                      <input
+                        type="text"
+                        value={String(editForm['postal_code'] || '')}
+                        onChange={(e) => setEditForm({ ...editForm, postal_code: e.target.value })}
+                        className="w-full h-8 px-1.5 border border-[#CBD5E1] font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Status</label>
+                  <select
+                    value={String(editForm['employment_status'] || 'active')}
+                    onChange={(e) => setEditForm({ ...editForm, employment_status: e.target.value })}
+                    className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                  >
+                    <option value="active">active</option>
+                    <option value="onboarding">onboarding</option>
+                    <option value="volunteer">volunteer (unpaid)</option>
+                    <option value="inactive">inactive</option>
+                    <option value="terminated">terminated</option>
+                  </select>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
@@ -646,6 +820,24 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                     <span className="text-[#4B5563] block">Directory Sync</span>
                     <span className="font-mono">{selected.scim_active ? 'Active' : 'Inactive'}</span>
                   </div>
+                  <div>
+                    <span className="text-[#4B5563] block">Personal Email</span>
+                    <span className="font-mono text-[#111827]">{selected.personal_email || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#4B5563] block">Phone</span>
+                    <span className="font-mono text-[#111827]">{selected.phone || '—'}</span>
+                  </div>
+                  <div className="col-span-2">
+                    <span className="text-[#4B5563] block">Mailing Address</span>
+                    <span className="text-[#111827]">
+                      {selected.address_line1 || selected.city || selected.state || selected.postal_code
+                        ? [selected.address_line1, [selected.city, selected.state].filter(Boolean).join(', '), selected.postal_code]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : '—'}
+                    </span>
+                  </div>
                 </div>
 
                 {(() => {
@@ -726,14 +918,29 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                             {a.notes && <span className="text-[#4B5563]"> · {a.notes}</span>}
                           </div>
                           {canWrite && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteAssociation(a.id)}
-                              className="text-[#4B5563] hover:text-red-700"
-                              aria-label="Remove association"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="inline-flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingAssocId(a.id);
+                                  setAssocTypeId(a.association_type_id);
+                                  setAssocTargetEmpId(a.target_employee_id || '');
+                                  setAssocLabel(a.target_label);
+                                  setAssocNotes(a.notes || '');
+                                }}
+                                className="text-[#1D4E89] hover:underline text-[11px]"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteAssociation(a.id)}
+                                className="text-[#4B5563] hover:text-red-700"
+                                aria-label="Remove association"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           )}
                         </div>
                       ))}
@@ -786,8 +993,22 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                           className="flex-1 h-8 px-2 border border-[#CBD5E1]"
                         />
                         <button type="submit" className="px-3 h-8 bg-[#162B49] text-white font-semibold shrink-0">
-                          Link
+                          {editingAssocId ? 'Update' : 'Link'}
                         </button>
+                        {editingAssocId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAssocId(null);
+                              setAssocTargetEmpId('');
+                              setAssocLabel('');
+                              setAssocNotes('');
+                            }}
+                            className="px-2 h-8 border border-[#CBD5E1]"
+                          >
+                            Cancel
+                          </button>
+                        )}
                       </div>
                     </form>
                   )}
@@ -843,16 +1064,35 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
                   />
                 </div>
                 <div>
-                  <label className="block font-medium mb-1">Job Title</label>
-                  <input
-                    type="text"
-                    list="dir-job-titles"
+                  <label className="block font-medium mb-1">Standardized Job Title</label>
+                  <JobTitleSelect
                     value={String(createForm['job_title'] || '')}
-                    onChange={(e) => setCreateForm({ ...createForm, job_title: e.target.value })}
-                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    onChange={(val, rec) =>
+                      setCreateForm({
+                        ...createForm,
+                        job_title: val,
+                        ...(rec?.department_id && !createForm['department_id'] ? { department_id: rec.department_id } : {}),
+                      })
+                    }
+                    lookups={lookups}
+                    user={user}
+                    onLookupsChanged={onLookupsChanged}
+                    defaultDepartmentId={String(createForm['department_id'] || '')}
                   />
                 </div>
               </div>
+              {isAdmin && (
+                <div>
+                  <label className="block font-medium mb-1">Manual Employee ID # (optional — auto-generated if blank)</label>
+                  <input
+                    type="text"
+                    placeholder="Leave blank to auto-assign next sequential ID"
+                    value={String(createForm['employee_number'] || '')}
+                    onChange={(e) => setCreateForm({ ...createForm, employee_number: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono"
+                  />
+                </div>
+              )}
               <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Department</label>
@@ -953,12 +1193,25 @@ export function DirectoryModule({ user, lookups }: DirectoryModuleProps) {
         </div>
       )}
 
-        <datalist id="dir-job-titles">
-          {lookups?.jobTitles.map((jt) => (
-            <option key={jt.id} value={jt.title} />
-          ))}
-        </datalist>
       </div>
+
+      {profileModalId && (
+        <EmployeeProfileModal
+          employeeId={profileModalId}
+          allEmployees={employees}
+          user={user}
+          lookups={lookups}
+          onClose={() => setProfileModalId(null)}
+          onSelectEmployee={(nextId) => setProfileModalId(nextId)}
+          onUpdated={loadEmployees}
+          onLookupsChanged={onLookupsChanged}
+          onGenerateLetter={(empId) => {
+            setProfileModalId(null);
+            setLetterTargetId(empId);
+          }}
+          onImpersonateUser={onImpersonateUser}
+        />
+      )}
 
       {letterTargetId && (
         <LetterGeneratorModal

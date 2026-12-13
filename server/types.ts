@@ -42,6 +42,11 @@ export interface AuthUser {
   employee_id: string | null;
   status: string;
   auth_method: 'local' | 'okta' | 'onboarding' | 'applicant';
+  impersonated_by?: {
+    id: string;
+    email: string;
+    display_name: string;
+  } | null;
 }
 
 export interface EmployeeIdConfig {

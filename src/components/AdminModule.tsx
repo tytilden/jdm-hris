@@ -6,11 +6,14 @@ import {
   Copy,
   KeyRound,
   Mail,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Send,
   Trash2,
+  UserCog,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type {
@@ -19,6 +22,7 @@ import type {
   AuthUser,
   CustomFormRecord,
   CustomFormType,
+  EmployeeRecord,
   FormFieldDef,
   LookupsData,
   Permission,
@@ -118,13 +122,15 @@ interface AdminModuleProps {
   user: AuthUser;
   lookups: LookupsData | null;
   onLookupsChanged: () => void;
+  onImpersonateUser?: (userId: string) => Promise<void> | void;
 }
 
-export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProps) {
+export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser }: AdminModuleProps) {
   const [subTab, setSubTab] = useState<
     'org' | 'positions' | 'processes' | 'form_builder' | 'fields' | 'okta' | 'rbac' | 'audit'
   >('org');
   const [config, setConfig] = useState<AdminConfigResponse | null>(null);
+  const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
   const [audits, setAudits] = useState<AuditLogRow[]>([]);
   const [auditQuery, setAuditQuery] = useState('');
 
@@ -132,17 +138,21 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   const [empIdForm, setEmpIdForm] = useState({ prefix: 'JDM', includeYear: true, separator: '-', padding: 5, nextSeq: 1 });
   const [companyForm, setCompanyForm] = useState({ name: 'JDM', legalName: 'JDM Enterprise', state: 'OR', feinLast4: '', oregonBin: '' });
 
-  // Quick add entities
+  // Quick add / edit entities
+  const [editingDeptId, setEditingDeptId] = useState<string | null>(null);
   const [deptCode, setDeptCode] = useState('');
   const [deptName, setDeptName] = useState('');
+  const [editingCcId, setEditingCcId] = useState<string | null>(null);
   const [ccCode, setCcCode] = useState('');
   const [ccName, setCcName] = useState('');
   const [ccBudget, setCcBudget] = useState('');
+  const [editingClsId, setEditingClsId] = useState<string | null>(null);
   const [clsCode, setClsCode] = useState('');
   const [clsName, setClsName] = useState('');
   const [clsBasis, setClsBasis] = useState<'salary' | 'hourly' | 'unpaid'>('salary');
 
   // Pay Grades, Job Titles, Position Descriptions
+  const [editingPgId, setEditingPgId] = useState<string | null>(null);
   const [pgCode, setPgCode] = useState('');
   const [pgTitle, setPgTitle] = useState('');
   const [pgBasis, setPgBasis] = useState<'salary' | 'hourly' | 'unpaid'>('salary');
@@ -151,10 +161,12 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   const [pgMax, setPgMax] = useState('');
   const [pgStepsInput, setPgStepsInput] = useState('');
 
+  const [editingJtId, setEditingJtId] = useState<string | null>(null);
   const [jtCode, setJtCode] = useState('');
   const [jtTitle, setJtTitle] = useState('');
   const [jtDeptId, setJtDeptId] = useState('');
   const [jtGradeId, setJtGradeId] = useState('');
+  const [jtSyncEmployees, setJtSyncEmployees] = useState(true);
 
   const [pdCode, setPdCode] = useState('');
   const [pdTitle, setPdTitle] = useState('');
@@ -201,10 +213,12 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   const [editingLtId, setEditingLtId] = useState<string | null>(null);
 
   // Custom fields & associations
+  const [editingCfId, setEditingCfId] = useState<string | null>(null);
   const [cfKey, setCfKey] = useState('');
   const [cfLabel, setCfLabel] = useState('');
   const [cfType, setCfType] = useState<'text' | 'number' | 'date' | 'select' | 'boolean'>('text');
   const [cfOptions, setCfOptions] = useState('');
+  const [editingAtId, setEditingAtId] = useState<string | null>(null);
   const [atCode, setAtCode] = useState('');
   const [atLabel, setAtLabel] = useState('');
 
@@ -256,16 +270,40 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   const [requireApplicantEmailVerify, setRequireApplicantEmailVerify] = useState(false);
   const [savingApplicantPortal, setSavingApplicantPortal] = useState(false);
 
-  // Create User & Role
+  // Create / Edit User & Role
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserName, setNewUserName] = useState('');
   const [newUserRole, setNewUserRole] = useState('employee');
   const [newUserPass, setNewUserPass] = useState('');
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [editUserForm, setEditUserForm] = useState({
+    display_name: '',
+    email: '',
+    role_id: 'employee',
+    status: 'active',
+    employee_id: '',
+    new_password: '',
+  });
+  const [savingUserEdit, setSavingUserEdit] = useState(false);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [impersonatingUserId, setImpersonatingUserId] = useState<string | null>(null);
+
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
   const [newRoleName, setNewRoleName] = useState('');
   const [newRoleDesc, setNewRoleDesc] = useState('');
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Clear transient banners whenever switching admin tabs
+  useEffect(() => {
+    setMessage(null);
+    setError(null);
+    setIssuedInvite(null);
+    setNewlyMintedToken(null);
+    setOktaDiscoveryResult(null);
+    setSmtpTestResult(null);
+  }, [subTab]);
 
   const canConfig = user.permissions.includes('admin:config');
   const canManageForms = canConfig || user.permissions.includes('forms:manage');
@@ -276,8 +314,12 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   const loadConfig = useCallback(async () => {
     if (canConfig) {
       try {
-        const cfg = await apiFetch<AdminConfigResponse>('/api/admin/config');
+        const [cfg, emps] = await Promise.all([
+          apiFetch<AdminConfigResponse>('/api/admin/config'),
+          apiFetch<EmployeeRecord[]>('/api/employees').catch(() => [] as EmployeeRecord[]),
+        ]);
         setConfig(cfg);
+        setEmployees(emps);
         setEmpIdForm(cfg.employeeIdConfig);
         setCompanyForm(cfg.companyProfile);
         setOktaForm({
@@ -401,87 +443,151 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
     }
   };
 
-  const addDepartment = async (e: React.FormEvent) => {
+  const saveDepartment = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/departments', { method: 'POST', body: JSON.stringify({ code: deptCode, name: deptName }) });
+      if (editingDeptId) {
+        await apiFetch(`/api/admin/departments/${encodeURIComponent(editingDeptId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ code: deptCode, name: deptName }),
+        });
+        setMessage('Department updated.');
+      } else {
+        await apiFetch('/api/admin/departments', { method: 'POST', body: JSON.stringify({ code: deptCode, name: deptName }) });
+        setMessage('Department added.');
+      }
+      setEditingDeptId(null);
       setDeptCode('');
       setDeptName('');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add department');
+      setError(err instanceof Error ? err.message : 'Failed to save department');
     }
   };
 
-  const addCostCenter = async (e: React.FormEvent) => {
+  const saveCostCenter = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/cost-centers', {
-        method: 'POST',
-        body: JSON.stringify({ code: ccCode, name: ccName, budget_annual: Number(ccBudget) || 0 }),
-      });
+      const payload = { code: ccCode, name: ccName, budget_annual: Number(ccBudget) || 0 };
+      if (editingCcId) {
+        await apiFetch(`/api/admin/cost-centers/${encodeURIComponent(editingCcId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Cost center updated.');
+      } else {
+        await apiFetch('/api/admin/cost-centers', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Cost center added.');
+      }
+      setEditingCcId(null);
       setCcCode('');
       setCcName('');
       setCcBudget('');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add cost center');
+      setError(err instanceof Error ? err.message : 'Failed to save cost center');
     }
   };
 
-  const addClassification = async (e: React.FormEvent) => {
+  const saveClassification = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/classifications', {
-        method: 'POST',
-        body: JSON.stringify({ code: clsCode, name: clsName, pay_basis: clsBasis }),
-      });
+      const payload = { code: clsCode, name: clsName, pay_basis: clsBasis };
+      if (editingClsId) {
+        await apiFetch(`/api/admin/classifications/${encodeURIComponent(editingClsId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Employee classification updated.');
+      } else {
+        await apiFetch('/api/admin/classifications', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Employee classification added.');
+      }
+      setEditingClsId(null);
       setClsCode('');
       setClsName('');
+      setClsBasis('salary');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add classification');
+      setError(err instanceof Error ? err.message : 'Failed to save classification');
     }
   };
 
-  const addCustomField = async (e: React.FormEvent) => {
+  const saveCustomField = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
+    const parsedOptions = cfType === 'select' ? cfOptions.split(',').map((s) => s.trim()).filter(Boolean) : [];
     try {
-      await apiFetch('/api/admin/custom-fields', {
-        method: 'POST',
-        body: JSON.stringify({
-          field_key: cfKey,
-          label: cfLabel,
-          field_type: cfType,
-          options: cfType === 'select' ? cfOptions.split(',').map((s) => s.trim()).filter(Boolean) : [],
-        }),
-      });
+      if (editingCfId) {
+        await apiFetch(`/api/admin/custom-fields/${encodeURIComponent(editingCfId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            label: cfLabel,
+            field_type: cfType,
+            options: parsedOptions,
+          }),
+        });
+        setMessage('Custom field updated.');
+      } else {
+        await apiFetch('/api/admin/custom-fields', {
+          method: 'POST',
+          body: JSON.stringify({
+            field_key: cfKey,
+            label: cfLabel,
+            field_type: cfType,
+            options: parsedOptions,
+          }),
+        });
+        setMessage('Custom field added.');
+      }
+      setEditingCfId(null);
       setCfKey('');
       setCfLabel('');
+      setCfType('text');
       setCfOptions('');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add custom field');
+      setError(err instanceof Error ? err.message : 'Failed to save custom field');
     }
   };
 
-  const addAssociationType = async (e: React.FormEvent) => {
+  const saveAssociationType = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/association-types', {
-        method: 'POST',
-        body: JSON.stringify({ code: atCode, label: atLabel, target_kind: 'employee' }),
-      });
+      if (editingAtId) {
+        await apiFetch(`/api/admin/association-types/${encodeURIComponent(editingAtId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ code: atCode, label: atLabel, target_kind: 'employee' }),
+        });
+        setMessage('Association type updated.');
+      } else {
+        await apiFetch('/api/admin/association-types', {
+          method: 'POST',
+          body: JSON.stringify({ code: atCode, label: atLabel, target_kind: 'employee' }),
+        });
+        setMessage('Association type added.');
+      }
+      setEditingAtId(null);
       setAtCode('');
       setAtLabel('');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add association type');
+      setError(err instanceof Error ? err.message : 'Failed to save association type');
     }
   };
 
@@ -593,9 +699,10 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
     }
   };
 
-  const addPayGrade = async (e: React.FormEvent) => {
+  const savePayGrade = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     const parsedSteps = pgStepsInput
       .split(',')
       .map((s, idx) => {
@@ -608,51 +715,81 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
         return { step: idx + 1, rate: Number(cleaned) || 0 };
       })
       .filter((x): x is { step: number; rate: number } => x !== null);
+    const payload = {
+      code: pgCode,
+      title: pgTitle,
+      pay_basis: pgBasis,
+      min_rate: pgBasis === 'unpaid' ? 0 : Number(pgMin) || 0,
+      mid_rate: pgBasis === 'unpaid' ? 0 : Number(pgMid) || 0,
+      max_rate: pgBasis === 'unpaid' ? 0 : Number(pgMax) || 0,
+      steps: parsedSteps,
+    };
     try {
-      await apiFetch('/api/admin/pay-grades', {
-        method: 'POST',
-        body: JSON.stringify({
-          code: pgCode,
-          title: pgTitle,
-          pay_basis: pgBasis,
-          min_rate: pgBasis === 'unpaid' ? 0 : Number(pgMin) || 0,
-          mid_rate: pgBasis === 'unpaid' ? 0 : Number(pgMid) || 0,
-          max_rate: pgBasis === 'unpaid' ? 0 : Number(pgMax) || 0,
-          steps: parsedSteps,
-        }),
-      });
+      if (editingPgId) {
+        await apiFetch(`/api/admin/pay-grades/${encodeURIComponent(editingPgId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Pay grade updated.');
+      } else {
+        await apiFetch('/api/admin/pay-grades', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Pay grade saved.');
+      }
+      setEditingPgId(null);
       setPgCode('');
       setPgTitle('');
+      setPgBasis('salary');
       setPgMin('');
       setPgMid('');
       setPgMax('');
       setPgStepsInput('');
-      setMessage('Pay grade saved.');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add pay grade');
+      setError(err instanceof Error ? err.message : 'Failed to save pay grade');
     }
   };
 
-  const addJobTitle = async (e: React.FormEvent) => {
+  const saveJobTitle = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/job-titles', {
-        method: 'POST',
-        body: JSON.stringify({
-          code: jtCode,
-          title: jtTitle,
-          department_id: jtDeptId || null,
-          pay_grade_id: jtGradeId || null,
-        }),
-      });
+      if (editingJtId) {
+        await apiFetch(`/api/admin/job-titles/${encodeURIComponent(editingJtId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            code: jtCode,
+            title: jtTitle,
+            department_id: jtDeptId || null,
+            pay_grade_id: jtGradeId || null,
+            sync_employees: jtSyncEmployees,
+          }),
+        });
+        setMessage('Job title updated.');
+      } else {
+        await apiFetch('/api/admin/job-titles', {
+          method: 'POST',
+          body: JSON.stringify({
+            code: jtCode,
+            title: jtTitle,
+            department_id: jtDeptId || null,
+            pay_grade_id: jtGradeId || null,
+          }),
+        });
+        setMessage('Job title added.');
+      }
+      setEditingJtId(null);
       setJtCode('');
       setJtTitle('');
-      setMessage('Job title added.');
+      setJtDeptId('');
+      setJtGradeId('');
+      setJtSyncEmployees(true);
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add job title');
+      setError(err instanceof Error ? err.message : 'Failed to save job title');
     }
   };
 
@@ -863,31 +1000,50 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
     }
   };
 
-  const createCustomRole = async (e: React.FormEvent) => {
+  const saveCustomRole = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
-      await apiFetch('/api/admin/roles', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newRoleName,
-          description: newRoleDesc,
-          permissions: ['self:read', 'self:write', 'directory:read'],
-        }),
-      });
+      if (editingRoleId) {
+        await apiFetch(`/api/admin/roles/${encodeURIComponent(editingRoleId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: newRoleName,
+            description: newRoleDesc,
+          }),
+        });
+        setMessage('Custom role updated.');
+      } else {
+        await apiFetch('/api/admin/roles', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newRoleName,
+            description: newRoleDesc,
+            permissions: ['self:read', 'self:write', 'directory:read'],
+          }),
+        });
+        setMessage('Custom role created. Toggle permissions in the matrix below.');
+      }
+      setEditingRoleId(null);
       setNewRoleName('');
       setNewRoleDesc('');
-      setMessage('Custom role created. Toggle permissions in the matrix below.');
       onLookupsChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create role');
+      setError(err instanceof Error ? err.message : 'Failed to save role');
     }
   };
 
   const deleteCustomRole = async (roleId: string) => {
     setError(null);
+    setMessage(null);
     try {
       await apiFetch(`/api/admin/roles/${encodeURIComponent(roleId)}`, { method: 'DELETE' });
+      if (editingRoleId === roleId) {
+        setEditingRoleId(null);
+        setNewRoleName('');
+        setNewRoleDesc('');
+      }
       setMessage('Role deleted.');
       onLookupsChanged();
     } catch (err) {
@@ -896,17 +1052,23 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   };
 
   const toggleRolePermission = async (roleId: string, currentPerms: Permission[], perm: Permission) => {
-    const next = currentPerms.includes(perm) ? currentPerms.filter((p) => p !== perm) : [...currentPerms, perm];
-    await apiFetch(`/api/admin/roles/${encodeURIComponent(roleId)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ permissions: next }),
-    });
-    onLookupsChanged();
+    setError(null);
+    try {
+      const next = currentPerms.includes(perm) ? currentPerms.filter((p) => p !== perm) : [...currentPerms, perm];
+      await apiFetch(`/api/admin/roles/${encodeURIComponent(roleId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ permissions: next }),
+      });
+      onLookupsChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update role permission');
+    }
   };
 
   const createUserAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setMessage(null);
     try {
       await apiFetch('/api/admin/users', {
         method: 'POST',
@@ -920,6 +1082,7 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
       setNewUserEmail('');
       setNewUserName('');
       setNewUserPass('');
+      setMessage('User account created.');
       await loadConfig();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create user');
@@ -927,11 +1090,88 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
   };
 
   const updateUserRole = async (userId: string, roleId: string, status: string) => {
-    await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ role_id: roleId, status }),
+    setError(null);
+    try {
+      await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role_id: roleId, status }),
+      });
+      await loadConfig();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update user');
+    }
+  };
+
+  const startEditUser = (u: AdminConfigResponse['users'][number]) => {
+    setEditingUserId(u.id);
+    setEditUserForm({
+      display_name: u.display_name,
+      email: u.email,
+      role_id: u.role_id,
+      status: u.status,
+      employee_id: u.employee_id || '',
+      new_password: '',
     });
-    await loadConfig();
+    setConfirmDeleteUserId(null);
+    setError(null);
+    setMessage(null);
+  };
+
+  const saveEditedUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUserId) return;
+    setError(null);
+    setMessage(null);
+    setSavingUserEdit(true);
+    try {
+      const payload: Record<string, unknown> = {
+        display_name: editUserForm.display_name.trim(),
+        email: editUserForm.email.trim(),
+        role_id: editUserForm.role_id,
+        status: editUserForm.status,
+        employee_id: editUserForm.employee_id || null,
+      };
+      if (editUserForm.new_password.trim()) {
+        payload.new_password = editUserForm.new_password.trim();
+      }
+      await apiFetch(`/api/admin/users/${encodeURIComponent(editingUserId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setEditingUserId(null);
+      setMessage('User account updated.');
+      await loadConfig();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update user account');
+    } finally {
+      setSavingUserEdit(false);
+    }
+  };
+
+  const deleteUserAccount = async (userId: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+      setConfirmDeleteUserId(null);
+      setMessage('User account deleted.');
+      await loadConfig();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete user account');
+    }
+  };
+
+  const triggerImpersonate = async (userId: string) => {
+    if (!onImpersonateUser) return;
+    setError(null);
+    setImpersonatingUserId(userId);
+    try {
+      await onImpersonateUser(userId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to impersonate user');
+    } finally {
+      setImpersonatingUserId(null);
+    }
   };
 
   const createAccountInvite = async (e: React.FormEvent) => {
@@ -1176,8 +1416,32 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
         </div>
       </div>
 
-      {message && <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-xs text-emerald-900">{message}</div>}
-      {error && <div className="bg-red-50 border border-red-300 px-4 py-2 text-xs text-red-900">{error}</div>}
+      {message && (
+        <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-xs text-emerald-900 flex items-center justify-between gap-2">
+          <span>{message}</span>
+          <button
+            type="button"
+            onClick={() => setMessage(null)}
+            className="text-emerald-700 hover:text-emerald-900"
+            aria-label="Dismiss message"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="bg-red-50 border border-red-300 px-4 py-2 text-xs text-red-900 flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-red-700 hover:text-red-900"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {subTab === 'org' && canConfig && (
         <div className="space-y-4 text-xs">
@@ -1301,8 +1565,23 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* Departments */}
             <div className="bg-white border border-[#CBD5E1]">
-              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold">Departments</div>
-              <form onSubmit={addDepartment} className="p-3 border-b border-[#E2E8F0] flex gap-2">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <span className="font-semibold">Departments</span>
+                {editingDeptId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingDeptId(null);
+                      setDeptCode('');
+                      setDeptName('');
+                    }}
+                    className="text-[11px] text-[#1D4E89] hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <form onSubmit={saveDepartment} className="p-3 border-b border-[#E2E8F0] flex gap-2">
                 <input
                   type="text"
                   required
@@ -1319,27 +1598,52 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                   onChange={(e) => setDeptName(e.target.value)}
                   className="flex-1 h-8 px-2 border border-[#CBD5E1]"
                 />
-                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold">
-                  <Plus className="w-3.5 h-3.5" />
+                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold shrink-0">
+                  {editingDeptId ? 'Save' : <Plus className="w-3.5 h-3.5" />}
                 </button>
               </form>
               <div className="divide-y divide-[#E2E8F0] max-h-60 overflow-y-auto">
                 {lookups?.departments.length === 0 && <div className="p-3 text-[#4B5563]">No departments configured.</div>}
                 {lookups?.departments.map((d) => (
-                  <div key={d.id} className="px-3 py-2 flex items-center justify-between">
+                  <div
+                    key={d.id}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 ${editingDeptId === d.id ? 'bg-[#EDF4FB]' : ''}`}
+                  >
                     <span>
                       <strong className="font-mono">{d.code}</strong> · {d.name}
                     </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/departments/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
-                        onLookupsChanged();
-                      }}
-                      className="text-[#4B5563] hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingDeptId(d.id);
+                          setDeptCode(d.code);
+                          setDeptName(d.name);
+                        }}
+                        className="text-[#4B5563] hover:text-[#1D4E89]"
+                        title="Edit department"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          await apiFetch(`/api/admin/departments/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+                          if (editingDeptId === d.id) {
+                            setEditingDeptId(null);
+                            setDeptCode('');
+                            setDeptName('');
+                          }
+                          setMessage('Department deleted.');
+                          onLookupsChanged();
+                        }}
+                        className="text-[#4B5563] hover:text-red-700"
+                        title="Delete department"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1347,8 +1651,24 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
 
             {/* Cost Centers */}
             <div className="bg-white border border-[#CBD5E1]">
-              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold">Cost Centers</div>
-              <form onSubmit={addCostCenter} className="p-3 border-b border-[#E2E8F0] flex gap-2">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <span className="font-semibold">Cost Centers</span>
+                {editingCcId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCcId(null);
+                      setCcCode('');
+                      setCcName('');
+                      setCcBudget('');
+                    }}
+                    className="text-[11px] text-[#1D4E89] hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <form onSubmit={saveCostCenter} className="p-3 border-b border-[#E2E8F0] flex gap-2">
                 <input
                   type="text"
                   required
@@ -1372,27 +1692,54 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                   onChange={(e) => setCcBudget(e.target.value)}
                   className="w-20 h-8 px-2 border border-[#CBD5E1] font-mono"
                 />
-                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold">
-                  <Plus className="w-3.5 h-3.5" />
+                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold shrink-0">
+                  {editingCcId ? 'Save' : <Plus className="w-3.5 h-3.5" />}
                 </button>
               </form>
               <div className="divide-y divide-[#E2E8F0] max-h-60 overflow-y-auto">
                 {lookups?.costCenters.length === 0 && <div className="p-3 text-[#4B5563]">No cost centers configured.</div>}
                 {lookups?.costCenters.map((c) => (
-                  <div key={c.id} className="px-3 py-2 flex items-center justify-between">
+                  <div
+                    key={c.id}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 ${editingCcId === c.id ? 'bg-[#EDF4FB]' : ''}`}
+                  >
                     <span>
                       <strong className="font-mono">{c.code}</strong> · {c.name} (${c.budget_annual.toLocaleString()})
                     </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/cost-centers/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
-                        onLookupsChanged();
-                      }}
-                      className="text-[#4B5563] hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCcId(c.id);
+                          setCcCode(c.code);
+                          setCcName(c.name);
+                          setCcBudget(String(c.budget_annual || 0));
+                        }}
+                        className="text-[#4B5563] hover:text-[#1D4E89]"
+                        title="Edit cost center"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          await apiFetch(`/api/admin/cost-centers/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+                          if (editingCcId === c.id) {
+                            setEditingCcId(null);
+                            setCcCode('');
+                            setCcName('');
+                            setCcBudget('');
+                          }
+                          setMessage('Cost center deleted.');
+                          onLookupsChanged();
+                        }}
+                        className="text-[#4B5563] hover:text-red-700"
+                        title="Delete cost center"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1400,8 +1747,24 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
 
             {/* Classifications */}
             <div className="bg-white border border-[#CBD5E1]">
-              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold">Employee Classifications</div>
-              <form onSubmit={addClassification} className="p-3 border-b border-[#E2E8F0] flex gap-2">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <span className="font-semibold">Employee Classifications</span>
+                {editingClsId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingClsId(null);
+                      setClsCode('');
+                      setClsName('');
+                      setClsBasis('salary');
+                    }}
+                    className="text-[11px] text-[#1D4E89] hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <form onSubmit={saveClassification} className="p-3 border-b border-[#E2E8F0] flex gap-2">
                 <input
                   type="text"
                   required
@@ -1427,8 +1790,8 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                   <option value="hourly">Hourly</option>
                   <option value="unpaid">Unpaid / Volunteer</option>
                 </select>
-                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold">
-                  <Plus className="w-3.5 h-3.5" />
+                <button type="submit" className="px-2.5 h-8 bg-[#1D4E89] text-white font-semibold shrink-0">
+                  {editingClsId ? 'Save' : <Plus className="w-3.5 h-3.5" />}
                 </button>
               </form>
               <div className="divide-y divide-[#E2E8F0] max-h-60 overflow-y-auto">
@@ -1436,20 +1799,47 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                   <div className="p-3 text-[#4B5563]">No classifications configured.</div>
                 )}
                 {lookups?.classifications.map((cl) => (
-                  <div key={cl.id} className="px-3 py-2 flex items-center justify-between">
+                  <div
+                    key={cl.id}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 ${editingClsId === cl.id ? 'bg-[#EDF4FB]' : ''}`}
+                  >
                     <span>
                       <strong className="font-mono">{cl.code}</strong> · {cl.name} ({cl.pay_basis})
                     </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/classifications/${encodeURIComponent(cl.id)}`, { method: 'DELETE' });
-                        onLookupsChanged();
-                      }}
-                      className="text-[#4B5563] hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingClsId(cl.id);
+                          setClsCode(cl.code);
+                          setClsName(cl.name);
+                          setClsBasis(cl.pay_basis);
+                        }}
+                        className="text-[#4B5563] hover:text-[#1D4E89]"
+                        title="Edit classification"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          await apiFetch(`/api/admin/classifications/${encodeURIComponent(cl.id)}`, { method: 'DELETE' });
+                          if (editingClsId === cl.id) {
+                            setEditingClsId(null);
+                            setClsCode('');
+                            setClsName('');
+                            setClsBasis('salary');
+                          }
+                          setMessage('Classification deleted.');
+                          onLookupsChanged();
+                        }}
+                        className="text-[#4B5563] hover:text-red-700"
+                        title="Delete classification"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1463,10 +1853,28 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Pay / Salary Tables */}
             <div className="bg-white border border-[#CBD5E1]">
-              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold text-[#111827]">
-                Pay &amp; Salary Tables (Grades)
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <span className="font-semibold text-[#111827]">Pay &amp; Salary Tables (Grades)</span>
+                {editingPgId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingPgId(null);
+                      setPgCode('');
+                      setPgTitle('');
+                      setPgBasis('salary');
+                      setPgMin('');
+                      setPgMid('');
+                      setPgMax('');
+                      setPgStepsInput('');
+                    }}
+                    className="text-[11px] text-[#1D4E89] hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
               </div>
-              <form onSubmit={addPayGrade} className="p-3 border-b border-[#E2E8F0] space-y-2">
+              <form onSubmit={savePayGrade} className="p-3 border-b border-[#E2E8F0] space-y-2">
                 <div className="grid grid-cols-3 gap-2">
                   <input
                     type="text"
@@ -1532,13 +1940,16 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                   />
                 )}
                 <button type="submit" className="px-3 h-8 bg-[#1D4E89] text-white font-semibold">
-                  Add Pay Grade
+                  {editingPgId ? 'Save Pay Grade' : 'Add Pay Grade'}
                 </button>
               </form>
               <div className="divide-y divide-[#E2E8F0] max-h-64 overflow-y-auto">
                 {lookups?.payGrades.length === 0 && <div className="p-3 text-[#4B5563]">No pay grades configured yet.</div>}
                 {lookups?.payGrades.map((pg) => (
-                  <div key={pg.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <div
+                    key={pg.id}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 ${editingPgId === pg.id ? 'bg-[#EDF4FB]' : ''}`}
+                  >
                     <div>
                       <div>
                         <strong className="font-mono">{pg.code}</strong> · {pg.title}{' '}
@@ -1551,16 +1962,39 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                         {pg.steps.length > 0 ? ` · ${pg.steps.length} steps` : ''}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/pay-grades/${encodeURIComponent(pg.id)}`, { method: 'DELETE' });
-                        onLookupsChanged();
-                      }}
-                      className="text-[#4B5563] hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPgId(pg.id);
+                          setPgCode(pg.code);
+                          setPgTitle(pg.title);
+                          setPgBasis(pg.pay_basis);
+                          setPgMin(pg.pay_basis === 'unpaid' ? '' : String(pg.min_rate));
+                          setPgMid(pg.pay_basis === 'unpaid' ? '' : String(pg.mid_rate));
+                          setPgMax(pg.pay_basis === 'unpaid' ? '' : String(pg.max_rate));
+                          setPgStepsInput(pg.steps.map((s) => String(s.rate)).join(', '));
+                        }}
+                        className="text-[#4B5563] hover:text-[#1D4E89]"
+                        title="Edit pay grade"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          await apiFetch(`/api/admin/pay-grades/${encodeURIComponent(pg.id)}`, { method: 'DELETE' });
+                          if (editingPgId === pg.id) setEditingPgId(null);
+                          setMessage('Pay grade deleted.');
+                          onLookupsChanged();
+                        }}
+                        className="text-[#4B5563] hover:text-red-700"
+                        title="Delete pay grade"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1568,10 +2002,26 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
 
             {/* Job Titles */}
             <div className="bg-white border border-[#CBD5E1]">
-              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold text-[#111827]">
-                Job Titles
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <span className="font-semibold text-[#111827]">Standardized Job Titles</span>
+                {editingJtId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingJtId(null);
+                      setJtCode('');
+                      setJtTitle('');
+                      setJtDeptId('');
+                      setJtGradeId('');
+                      setJtSyncEmployees(true);
+                    }}
+                    className="text-[11px] text-[#1D4E89] hover:underline"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
               </div>
-              <form onSubmit={addJobTitle} className="p-3 border-b border-[#E2E8F0] space-y-2">
+              <form onSubmit={saveJobTitle} className="p-3 border-b border-[#E2E8F0] space-y-2">
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
@@ -1616,14 +2066,27 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                     ))}
                   </select>
                 </div>
+                {editingJtId && (
+                  <label className="flex items-center gap-2 text-[11px] text-[#374151] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={jtSyncEmployees}
+                      onChange={(e) => setJtSyncEmployees(e.target.checked)}
+                    />
+                    <span>Also update employees currently assigned the previous title</span>
+                  </label>
+                )}
                 <button type="submit" className="px-3 h-8 bg-[#1D4E89] text-white font-semibold">
-                  Add Job Title
+                  {editingJtId ? 'Save Job Title' : 'Add Job Title'}
                 </button>
               </form>
               <div className="divide-y divide-[#E2E8F0] max-h-64 overflow-y-auto">
                 {lookups?.jobTitles.length === 0 && <div className="p-3 text-[#4B5563]">No job titles configured yet.</div>}
                 {lookups?.jobTitles.map((jt) => (
-                  <div key={jt.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <div
+                    key={jt.id}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 ${editingJtId === jt.id ? 'bg-[#EDF4FB]' : ''}`}
+                  >
                     <div>
                       <strong className="font-mono">{jt.code}</strong> · {jt.title}
                       <div className="text-[11px] text-[#4B5563]">
@@ -1631,16 +2094,37 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                         {jt.pay_grade_code ? ` · Grade ${jt.pay_grade_code}` : ''}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/job-titles/${encodeURIComponent(jt.id)}`, { method: 'DELETE' });
-                        onLookupsChanged();
-                      }}
-                      className="text-[#4B5563] hover:text-red-700"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingJtId(jt.id);
+                          setJtCode(jt.code);
+                          setJtTitle(jt.title);
+                          setJtDeptId(jt.department_id || '');
+                          setJtGradeId(jt.pay_grade_id || '');
+                          setJtSyncEmployees(true);
+                        }}
+                        className="text-[#4B5563] hover:text-[#1D4E89]"
+                        title="Edit job title"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          await apiFetch(`/api/admin/job-titles/${encodeURIComponent(jt.id)}`, { method: 'DELETE' });
+                          if (editingJtId === jt.id) setEditingJtId(null);
+                          setMessage('Job title deleted.');
+                          onLookupsChanged();
+                        }}
+                        className="text-[#4B5563] hover:text-red-700"
+                        title="Delete job title"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2559,18 +3043,34 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           {/* Custom Fields */}
           <div className="bg-white border border-[#CBD5E1]">
-            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold">
-              Configurable Directory Custom Fields
+            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+              <span className="font-semibold">Configurable Directory Custom Fields</span>
+              {editingCfId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCfId(null);
+                    setCfKey('');
+                    setCfLabel('');
+                    setCfType('text');
+                    setCfOptions('');
+                  }}
+                  className="text-[11px] text-[#1D4E89] hover:underline"
+                >
+                  Cancel Edit
+                </button>
+              )}
             </div>
-            <form onSubmit={addCustomField} className="p-3 border-b border-[#E2E8F0] space-y-2">
+            <form onSubmit={saveCustomField} className="p-3 border-b border-[#E2E8F0] space-y-2">
               <div className="grid grid-cols-3 gap-2">
                 <input
                   type="text"
                   required
+                  disabled={Boolean(editingCfId)}
                   placeholder="key (e.g. badge_id)"
                   value={cfKey}
                   onChange={(e) => setCfKey(e.target.value)}
-                  className="h-8 px-2 border border-[#CBD5E1] font-mono"
+                  className="h-8 px-2 border border-[#CBD5E1] font-mono disabled:bg-[#F6F8FA] disabled:text-[#6B7280]"
                 />
                 <input
                   type="text"
@@ -2601,29 +3101,57 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                 />
               )}
               <button type="submit" className="px-3 h-8 bg-[#1D4E89] text-white font-semibold">
-                Add Custom Field
+                {editingCfId ? 'Save Custom Field' : 'Add Custom Field'}
               </button>
             </form>
             <div className="divide-y divide-[#E2E8F0]">
               {lookups?.customFields.length === 0 && <div className="p-3 text-[#4B5563]">No custom fields defined yet.</div>}
               {lookups?.customFields.map((cf) => (
-                <div key={cf.id} className="px-4 py-2.5 flex items-center justify-between">
+                <div
+                  key={cf.id}
+                  className={`px-4 py-2.5 flex items-center justify-between gap-2 ${editingCfId === cf.id ? 'bg-[#EDF4FB]' : ''}`}
+                >
                   <div>
                     <span className="font-semibold text-[#111827]">{cf.label}</span>
                     <span className="ml-2 font-mono text-[#4B5563]">
                       {cf.field_key} · {cf.field_type}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await apiFetch(`/api/admin/custom-fields/${encodeURIComponent(cf.id)}`, { method: 'DELETE' });
-                      onLookupsChanged();
-                    }}
-                    className="text-[#4B5563] hover:text-red-700"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="inline-flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCfId(cf.id);
+                        setCfKey(cf.field_key);
+                        setCfLabel(cf.label);
+                        setCfType(cf.field_type);
+                        setCfOptions((cf.options || []).join(', '));
+                      }}
+                      className="text-[#4B5563] hover:text-[#1D4E89]"
+                      title="Edit custom field"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setError(null);
+                        await apiFetch(`/api/admin/custom-fields/${encodeURIComponent(cf.id)}`, { method: 'DELETE' });
+                        if (editingCfId === cf.id) {
+                          setEditingCfId(null);
+                          setCfKey('');
+                          setCfLabel('');
+                          setCfOptions('');
+                        }
+                        setMessage('Custom field deleted.');
+                        onLookupsChanged();
+                      }}
+                      className="text-[#4B5563] hover:text-red-700"
+                      title="Delete custom field"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -2631,10 +3159,23 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
 
           {/* Record Association Types */}
           <div className="bg-white border border-[#CBD5E1]">
-            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold">
-              Record Association Types
+            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+              <span className="font-semibold">Record Association Types</span>
+              {editingAtId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAtId(null);
+                    setAtCode('');
+                    setAtLabel('');
+                  }}
+                  className="text-[11px] text-[#1D4E89] hover:underline"
+                >
+                  Cancel Edit
+                </button>
+              )}
             </div>
-            <form onSubmit={addAssociationType} className="p-3 border-b border-[#E2E8F0] flex gap-2">
+            <form onSubmit={saveAssociationType} className="p-3 border-b border-[#E2E8F0] flex gap-2">
               <input
                 type="text"
                 required
@@ -2652,7 +3193,7 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                 className="flex-1 h-8 px-2 border border-[#CBD5E1]"
               />
               <button type="submit" className="px-3 h-8 bg-[#1D4E89] text-white font-semibold shrink-0">
-                Add Type
+                {editingAtId ? 'Save Type' : 'Add Type'}
               </button>
             </form>
             <div className="divide-y divide-[#E2E8F0]">
@@ -2660,20 +3201,45 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                 <div className="p-3 text-[#4B5563]">No association types configured yet.</div>
               )}
               {lookups?.associationTypes.map((at) => (
-                <div key={at.id} className="px-4 py-2.5 flex items-center justify-between">
+                <div
+                  key={at.id}
+                  className={`px-4 py-2.5 flex items-center justify-between gap-2 ${editingAtId === at.id ? 'bg-[#EDF4FB]' : ''}`}
+                >
                   <span>
                     <strong className="font-mono">{at.code}</strong> · {at.label}
                   </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await apiFetch(`/api/admin/association-types/${encodeURIComponent(at.id)}`, { method: 'DELETE' });
-                      onLookupsChanged();
-                    }}
-                    className="text-[#4B5563] hover:text-red-700"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="inline-flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAtId(at.id);
+                        setAtCode(at.code);
+                        setAtLabel(at.label);
+                      }}
+                      className="text-[#4B5563] hover:text-[#1D4E89]"
+                      title="Edit association type"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setError(null);
+                        await apiFetch(`/api/admin/association-types/${encodeURIComponent(at.id)}`, { method: 'DELETE' });
+                        if (editingAtId === at.id) {
+                          setEditingAtId(null);
+                          setAtCode('');
+                          setAtLabel('');
+                        }
+                        setMessage('Association type deleted.');
+                        onLookupsChanged();
+                      }}
+                      className="text-[#4B5563] hover:text-red-700"
+                      title="Delete association type"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -3340,65 +3906,134 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                     <th className="py-2 px-3">Email Verification</th>
                     <th className="py-2 px-3">Okta Linked</th>
                     <th className="py-2 px-3">Last Login</th>
+                    <th className="py-2 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E2E8F0]">
-                  {config.users.map((u) => (
-                    <tr key={u.id}>
-                      <td className="py-2 px-3">
-                        <div className="font-semibold">{u.display_name}</div>
-                        <div className="font-mono text-[11px] text-[#4B5563]">{u.email}</div>
-                      </td>
-                      <td className="py-2 px-3">
-                        <select
-                          value={u.role_id}
-                          onChange={(e) => updateUserRole(u.id, e.target.value, u.status)}
-                          className="h-7 px-2 border border-[#CBD5E1] bg-white"
-                        >
-                          {lookups?.roles.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.name}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="py-2 px-3">
-                        <select
-                          value={u.status}
-                          onChange={(e) => updateUserRole(u.id, u.role_id, e.target.value)}
-                          className="h-7 px-2 border border-[#CBD5E1] bg-white font-mono"
-                        >
-                          <option value="active">active</option>
-                          <option value="inactive">inactive</option>
-                        </select>
-                      </td>
-                      <td className="py-2 px-3">
-                        {u.email_verified === 0 ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-[#B45309]">Unverified</span>
-                            <button
-                              type="button"
-                              onClick={() => verifyUserEmailManually(u.id)}
-                              className="px-2 py-0.5 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[11px]"
-                            >
-                              Verify
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => resendUserVerification(u.id)}
-                              className="px-2 py-0.5 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[11px]"
-                            >
-                              Resend
-                            </button>
+                  {config.users.map((u) => {
+                    const canImpersonateThisUser =
+                      Boolean(onImpersonateUser) &&
+                      !user.impersonated_by &&
+                      u.status === 'active' &&
+                      u.id !== user.id &&
+                      (u.role_id !== 'super_admin' || user.role_id === 'super_admin');
+                    return (
+                      <tr key={u.id} className="hover:bg-[#F6F8FA]">
+                        <td className="py-2 px-3">
+                          <div className="font-semibold text-[#111827]">
+                            {u.display_name}
+                            {u.id === user.id && (
+                              <span className="ml-1.5 font-mono text-[10px] text-[#1D4E89]">(You)</span>
+                            )}
                           </div>
-                        ) : (
-                          <span className="font-mono text-[#15803D]">Verified</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 font-mono">{u.okta_sub ? 'Yes' : 'Local'}</td>
-                      <td className="py-2 px-3 font-mono text-[#4B5563]">{u.last_login_at ? u.last_login_at.slice(0, 16) : 'Never'}</td>
-                    </tr>
-                  ))}
+                          <div className="font-mono text-[11px] text-[#4B5563]">{u.email}</div>
+                        </td>
+                        <td className="py-2 px-3">
+                          <select
+                            value={u.role_id}
+                            onChange={(e) => updateUserRole(u.id, e.target.value, u.status)}
+                            className="h-7 px-2 border border-[#CBD5E1] bg-white"
+                          >
+                            {lookups?.roles.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="py-2 px-3">
+                          <select
+                            value={u.status}
+                            onChange={(e) => updateUserRole(u.id, u.role_id, e.target.value)}
+                            className="h-7 px-2 border border-[#CBD5E1] bg-white font-mono"
+                          >
+                            <option value="active">active</option>
+                            <option value="inactive">inactive</option>
+                          </select>
+                        </td>
+                        <td className="py-2 px-3">
+                          {u.email_verified === 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[#B45309]">Unverified</span>
+                              <button
+                                type="button"
+                                onClick={() => verifyUserEmailManually(u.id)}
+                                className="px-2 py-0.5 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[11px]"
+                              >
+                                Verify
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resendUserVerification(u.id)}
+                                className="px-2 py-0.5 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[11px]"
+                              >
+                                Resend
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="font-mono text-[#15803D]">Verified</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 font-mono">{u.okta_sub ? 'Yes' : 'Local'}</td>
+                        <td className="py-2 px-3 font-mono text-[#4B5563]">
+                          {u.last_login_at ? u.last_login_at.slice(0, 16) : 'Never'}
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {canImpersonateThisUser && (
+                              <button
+                                type="button"
+                                disabled={impersonatingUserId === u.id}
+                                onClick={() => triggerImpersonate(u.id)}
+                                className="px-2 py-1 border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950 font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                                title="Sign in temporarily as this user (audit-logged)"
+                              >
+                                <UserCog className="w-3 h-3" />
+                                <span>{impersonatingUserId === u.id ? '...' : 'Impersonate'}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => startEditUser(u)}
+                              className="px-2 py-1 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] inline-flex items-center gap-1"
+                              title="Edit user account"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                            {u.id !== user.id &&
+                              (confirmDeleteUserId === u.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteUserAccount(u.id)}
+                                    className="px-2 py-1 bg-red-700 text-white font-semibold"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteUserId(null)}
+                                    className="px-1.5 py-1 border border-[#CBD5E1] bg-white"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteUserId(u.id)}
+                                  className="p-1 border border-[#CBD5E1] bg-white text-[#4B5563] hover:text-red-700"
+                                  title="Delete user account"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -3406,10 +4041,23 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
 
           {/* RBAC Role Creation & Permission Matrix */}
           <div className="bg-white border border-[#CBD5E1]">
-            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold text-[#111827]">
-              RBAC Roles &amp; Permission Matrix
+            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+              <span className="font-semibold text-[#111827]">RBAC Roles &amp; Permission Matrix</span>
+              {editingRoleId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingRoleId(null);
+                    setNewRoleName('');
+                    setNewRoleDesc('');
+                  }}
+                  className="text-[11px] text-[#1D4E89] hover:underline"
+                >
+                  Cancel Role Edit
+                </button>
+              )}
             </div>
-            <form onSubmit={createCustomRole} className="p-3 border-b border-[#E2E8F0] grid grid-cols-1 md:grid-cols-4 gap-2">
+            <form onSubmit={saveCustomRole} className="p-3 border-b border-[#E2E8F0] grid grid-cols-1 md:grid-cols-4 gap-2">
               <input
                 type="text"
                 required
@@ -3426,7 +4074,7 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                 className="md:col-span-2 h-8 px-2 border border-[#CBD5E1]"
               />
               <button type="submit" className="h-8 bg-[#162B49] text-white font-semibold">
-                Create Custom Role
+                {editingRoleId ? 'Save Role Details' : 'Create Custom Role'}
               </button>
             </form>
             <div className="overflow-x-auto">
@@ -3439,14 +4087,28 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
                         <div className="inline-flex items-center gap-1">
                           <span>{r.name}</span>
                           {!r.is_system && (
-                            <button
-                              type="button"
-                              onClick={() => deleteCustomRole(r.id)}
-                              className="text-[#4B5563] hover:text-red-700"
-                              title="Delete custom role"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingRoleId(r.id);
+                                  setNewRoleName(r.name);
+                                  setNewRoleDesc(r.description || '');
+                                }}
+                                className="text-[#4B5563] hover:text-[#1D4E89]"
+                                title="Edit custom role name & description"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteCustomRole(r.id)}
+                                className="text-[#4B5563] hover:text-red-700"
+                                title="Delete custom role"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
                           )}
                         </div>
                       </th>
@@ -3541,6 +4203,113 @@ export function AdminModule({ user, lookups, onLookupsChanged }: AdminModuleProp
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Edit User Modal */}
+      {editingUserId && (
+        <div className="fixed inset-0 bg-black/45 z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white border border-[#CBD5E1]">
+            <div className="px-4 py-2.5 bg-[#162B49] text-white flex items-center justify-between">
+              <span className="text-xs font-semibold">Edit User Account</span>
+              <button type="button" onClick={() => setEditingUserId(null)} aria-label="Close modal">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={saveEditedUser} className="p-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-[#374151] mb-1">Display Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editUserForm.display_name}
+                    onChange={(e) => setEditUserForm({ ...editUserForm, display_name: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-[#374151] mb-1">Email *</label>
+                  <input
+                    type="email"
+                    required
+                    value={editUserForm.email}
+                    onChange={(e) => setEditUserForm({ ...editUserForm, email: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-[#374151] mb-1">Role</label>
+                  <select
+                    value={editUserForm.role_id}
+                    onChange={(e) => setEditUserForm({ ...editUserForm, role_id: e.target.value })}
+                    className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                  >
+                    {lookups?.roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-[#374151] mb-1">Account Status</label>
+                  <select
+                    value={editUserForm.status}
+                    onChange={(e) => setEditUserForm({ ...editUserForm, status: e.target.value })}
+                    className="w-full h-8 px-2 border border-[#CBD5E1] bg-white font-mono"
+                  >
+                    <option value="active">active</option>
+                    <option value="inactive">inactive</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-[#374151] mb-1">Linked Employee Record</label>
+                <select
+                  value={editUserForm.employee_id}
+                  onChange={(e) => setEditUserForm({ ...editUserForm, employee_id: e.target.value })}
+                  className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                >
+                  <option value="">Unlinked (Portal User Only)</option>
+                  {employees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.first_name} {emp.last_name} ({emp.employee_number}) — {emp.work_email}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[#374151] mb-1">
+                  Reset Password <span className="font-normal text-[#6B7280]">(optional, min 10 chars)</span>
+                </label>
+                <input
+                  type="password"
+                  minLength={10}
+                  placeholder="Leave blank to keep existing password"
+                  value={editUserForm.new_password}
+                  onChange={(e) => setEditUserForm({ ...editUserForm, new_password: e.target.value })}
+                  className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setEditingUserId(null)}
+                  className="px-3 h-8 border border-[#CBD5E1] bg-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingUserEdit}
+                  className="px-4 h-8 bg-[#1D4E89] hover:bg-[#163E6E] text-white font-semibold disabled:opacity-50"
+                >
+                  {savingUserEdit ? 'Saving...' : 'Save Account Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

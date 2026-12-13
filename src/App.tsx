@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { LogOut } from 'lucide-react';
+import { LogOut, UserCog, Undo2 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
 import { PublicJobsPage } from './components/PublicJobsPage.tsx';
 import { OverviewModule } from './components/OverviewModule.tsx';
@@ -109,6 +109,39 @@ export default function App() {
       setActiveTab(routeDefaultTab(authedUser));
     }
     await refreshLookups();
+  };
+
+  const [impersonationBusy, setImpersonationBusy] = useState(false);
+
+  const handleImpersonateUser = async (targetUserId: string) => {
+    setImpersonationBusy(true);
+    try {
+      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/impersonate', {
+        method: 'POST',
+        body: JSON.stringify({ userId: targetUserId }),
+      });
+      setSessionToken(res.token);
+      setUser(res.user);
+      setActiveTab(routeDefaultTab(res.user));
+      await refreshLookups();
+    } finally {
+      setImpersonationBusy(false);
+    }
+  };
+
+  const handleStopImpersonation = async () => {
+    setImpersonationBusy(true);
+    try {
+      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/stop-impersonation', {
+        method: 'POST',
+      });
+      setSessionToken(res.token);
+      setUser(res.user);
+      setActiveTab('admin');
+      await refreshLookups();
+    } finally {
+      setImpersonationBusy(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -243,6 +276,29 @@ export default function App() {
         </div>
       </header>
 
+      {/* Auditable Admin Impersonation Banner */}
+      {user.impersonated_by && (
+        <div className="bg-amber-100 border-b border-amber-400 px-6 py-2 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 shrink-0 print:hidden">
+          <div className="flex items-center gap-2">
+            <UserCog className="w-4 h-4 text-amber-800 shrink-0" />
+            <span>
+              <strong>Impersonation Active:</strong> Viewing JDM HRIS as{' '}
+              <strong>{user.display_name}</strong> ({user.email} · {user.role_name}). Original admin:{' '}
+              <span className="font-mono">{user.impersonated_by.display_name}</span>.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={impersonationBusy}
+            onClick={() => void handleStopImpersonation()}
+            className="px-3 py-1 bg-[#162B49] hover:bg-[#1E3A61] text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            <span>{impersonationBusy ? 'Returning...' : 'Return to Admin'}</span>
+          </button>
+        </div>
+      )}
+
       {/* Main Operational Viewport */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto p-4 md:p-5 print:p-0">
         {activeTab === 'overview' && (
@@ -257,19 +313,34 @@ export default function App() {
           <RecruitingModule
             user={user}
             lookups={lookups}
+            onLookupsChanged={refreshLookups}
             initialApplyJobId={intendedJobId}
             onConsumedInitialJob={() => setIntendedJobId(null)}
             onNavigate={(tab) => setActiveTab(tab as TabId)}
           />
         )}
-        {activeTab === 'directory' && <DirectoryModule user={user} lookups={lookups} />}
-        {activeTab === 'workflows' && <WorkflowsModule user={user} lookups={lookups} />}
+        {activeTab === 'directory' && (
+          <DirectoryModule
+            user={user}
+            lookups={lookups}
+            onLookupsChanged={refreshLookups}
+            onImpersonateUser={handleImpersonateUser}
+          />
+        )}
+        {activeTab === 'workflows' && (
+          <WorkflowsModule user={user} lookups={lookups} onLookupsChanged={refreshLookups} />
+        )}
         {activeTab === 'esign' && <FormsAndEsignModule user={user} lookups={lookups} />}
         {activeTab === 'vault' && <VaultModule user={user} lookups={lookups} />}
         {activeTab === 'payroll' && <PayrollModule user={user} lookups={lookups} />}
         {activeTab === 'reports' && <ReportsModule user={user} />}
         {activeTab === 'admin' && (
-          <AdminModule user={user} lookups={lookups} onLookupsChanged={refreshLookups} />
+          <AdminModule
+            user={user}
+            lookups={lookups}
+            onLookupsChanged={refreshLookups}
+            onImpersonateUser={handleImpersonateUser}
+          />
         )}
       </main>
     </div>

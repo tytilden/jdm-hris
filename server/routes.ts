@@ -524,6 +524,207 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id, employee_number: empNumber });
   });
 
+  app.get('/api/employees/:id/full', requireAuth, requirePermission('directory:read'), (req: AuthenticatedRequest, res) => {
+    const id = req.params['id'];
+    const empRow = db
+      .prepare(
+        `SELECT e.*, d.name AS department_name, c.code AS cost_center_code, c.name AS cost_center_name,
+                cl.name AS classification_name, cl.pay_basis AS classification_pay_basis
+         FROM employees e
+         LEFT JOIN departments d ON d.id = e.department_id
+         LEFT JOIN cost_centers c ON c.id = e.cost_center_id
+         LEFT JOIN classifications cl ON cl.id = e.classification_id
+         WHERE e.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+
+    if (!empRow) {
+      res.status(404).json({ error: 'Employee not found' });
+      return;
+    }
+
+    const perms = req.authUser?.permissions || [];
+    const isSelf = req.authUser?.employee_id === id;
+    const isAdminOrHr = perms.includes('directory:write') || perms.includes('admin:config');
+
+    const manager = empRow['manager_id']
+      ? db
+          .prepare(
+            'SELECT id, employee_number, first_name, last_name, job_title, work_email FROM employees WHERE id = ?',
+          )
+          .get(String(empRow['manager_id'])) || null
+      : null;
+
+    const directReports = db
+      .prepare(
+        `SELECT id, employee_number, first_name, last_name, job_title, employment_status
+         FROM employees
+         WHERE manager_id = ?
+         ORDER BY last_name ASC, first_name ASC`,
+      )
+      .all(id);
+
+    const linkedUser = isAdminOrHr || isSelf
+      ? db
+          .prepare(
+            `SELECT u.id, u.email, u.display_name, u.role_id, r.name AS role_name,
+                    u.status, u.email_verified, u.okta_sub, u.last_login_at, u.created_at
+             FROM users u
+             JOIN roles r ON r.id = u.role_id
+             WHERE u.employee_id = ?
+             ORDER BY u.created_at ASC
+             LIMIT 1`,
+          )
+          .get(id) || null
+      : null;
+
+    const associations = db
+      .prepare(
+        `SELECT ea.*, at.code AS type_code, at.label AS type_label,
+                te.first_name || ' ' || te.last_name AS target_employee_name, te.employee_number AS target_employee_number
+         FROM employee_associations ea
+         JOIN association_types at ON at.id = ea.association_type_id
+         LEFT JOIN employees te ON te.id = ea.target_employee_id
+         WHERE ea.employee_id = ?
+         ORDER BY ea.created_at DESC`,
+      )
+      .all(id);
+
+    const workflows = (
+      db
+        .prepare(
+          `SELECT w.*, e.employee_number, e.first_name, e.last_name, d.name AS target_department_name
+           FROM workflows w
+           LEFT JOIN employees e ON e.id = w.employee_id
+           LEFT JOIN departments d ON d.id = w.target_department_id
+           WHERE w.employee_id = ?
+           ORDER BY w.updated_at DESC`,
+        )
+        .all(id) as Array<Record<string, unknown>>
+    ).map((w) => ({
+      ...w,
+      steps: JSON.parse(String(w['steps_json'] || '[]')) as WorkflowStep[],
+    }));
+
+    const canSeeDocs = perms.includes('vault:verify') || perms.includes('admin:config') || isSelf;
+    const documents = canSeeDocs
+      ? db
+          .prepare(
+            `SELECT d.id, d.employee_id, d.workflow_id, d.title, d.doc_category, d.original_filename,
+                    d.mime_type, d.size_bytes, d.sha256_checksum, d.verification_status,
+                    d.uploaded_by, d.verified_by, d.created_at,
+                    e.employee_number, e.first_name, e.last_name
+             FROM secure_documents d
+             LEFT JOIN employees e ON e.id = d.employee_id
+             WHERE d.employee_id = ?
+             ORDER BY d.created_at DESC`,
+          )
+          .all(id)
+      : [];
+
+    const canSeeEsign = isAdminOrHr || perms.includes('esign:manage') || isSelf;
+    const esignRequests = canSeeEsign
+      ? db
+          .prepare(
+            `SELECT id, title, doc_category, document_text, payload_sha256, signer_user_id, signer_name, signer_email,
+                    employee_id, workflow_id, workflow_step_id, form_submission_id, job_application_id,
+                    requested_by_email, status, signed_name, signed_at, signer_ip, signature_mode,
+                    signature_data_url, seal_hmac, created_at, updated_at
+             FROM esign_requests
+             WHERE employee_id = ?
+             ORDER BY created_at DESC`,
+          )
+          .all(id)
+      : [];
+
+    const canSeeForms = isAdminOrHr || perms.includes('forms:manage') || isSelf;
+    const formSubmissions = canSeeForms
+      ? (
+          db
+            .prepare(
+              `SELECT fs.*, cf.code AS form_code, cf.form_type,
+                      er.status AS esign_status, er.signed_at
+               FROM form_submissions fs
+               LEFT JOIN custom_forms cf ON cf.id = fs.form_id
+               LEFT JOIN esign_requests er ON er.id = fs.esign_request_id
+               WHERE fs.employee_id = ?
+               ORDER BY fs.created_at DESC`,
+            )
+            .all(id) as Array<Record<string, unknown>>
+        ).map((s) => ({
+          ...s,
+          answers: JSON.parse(String(s['answers_json'] || '{}')),
+        }))
+      : [];
+
+    const canSeePayroll = perms.includes('payroll:read') || isSelf;
+    const payrollProfile = canSeePayroll
+      ? db
+          .prepare(
+            `SELECT e.id AS employee_id, e.employee_number, e.first_name, e.last_name, e.work_email,
+                    e.employment_status, e.bank_account_last4, d.name AS department_name,
+                    COALESCE(p.pay_basis, COALESCE(cl.pay_basis, 'salary')) AS pay_basis,
+                    COALESCE(p.rate, 0) AS rate,
+                    COALESCE(p.pay_frequency, 'biweekly') AS pay_frequency,
+                    COALESCE(p.filing_status, 'single') AS filing_status,
+                    COALESCE(p.federal_additional_withholding, 0) AS federal_additional_withholding,
+                    COALESCE(p.oregon_allowances, 1) AS oregon_allowances,
+                    COALESCE(p.pre_tax_deduction_per_period, 0) AS pre_tax_deduction_per_period,
+                    COALESCE(p.post_tax_deduction_per_period, 0) AS post_tax_deduction_per_period,
+                    COALESCE(p.exempt_federal, 0) AS exempt_federal,
+                    COALESCE(p.exempt_oregon, 0) AS exempt_oregon
+             FROM employees e
+             LEFT JOIN departments d ON d.id = e.department_id
+             LEFT JOIN classifications cl ON cl.id = e.classification_id
+             LEFT JOIN payroll_profiles p ON p.employee_id = e.id
+             WHERE e.id = ?`,
+          )
+          .get(id) || null
+      : null;
+
+    const recentPaystubs = canSeePayroll
+      ? db
+          .prepare(
+            `SELECT pi.*, pr.run_number, pr.period_start, pr.period_end, pr.pay_date, pr.status AS run_status
+             FROM payroll_items pi
+             JOIN payroll_runs pr ON pr.id = pi.run_id
+             WHERE pi.employee_id = ?
+             ORDER BY pr.pay_date DESC
+             LIMIT 12`,
+          )
+          .all(id)
+      : [];
+
+    const jobTitleStr = typeof empRow['job_title'] === 'string' ? empRow['job_title'].trim() : '';
+    const positionDescription = jobTitleStr
+      ? db
+          .prepare(
+            `SELECT pd.*, jt.title AS job_title_name, jt.code AS job_title_code
+             FROM position_descriptions pd
+             LEFT JOIN job_titles jt ON jt.id = pd.job_title_id
+             WHERE LOWER(jt.title) = LOWER(?) OR LOWER(pd.title) = LOWER(?)
+             ORDER BY pd.updated_at DESC
+             LIMIT 1`,
+          )
+          .get(jobTitleStr, jobTitleStr) || null
+      : null;
+
+    res.json({
+      employee: sanitizeEmployeeRow(empRow),
+      manager,
+      directReports,
+      linkedUser,
+      associations,
+      workflows,
+      documents,
+      esignRequests,
+      formSubmissions,
+      payrollProfile,
+      recentPaystubs,
+      positionDescription,
+    });
+  });
+
   app.put('/api/employees/:id', requireAuth, requirePermission('directory:write'), (req: AuthenticatedRequest, res) => {
     const id = req.params['id'];
     const existing = db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as Record<string, unknown> | undefined;
@@ -539,54 +740,209 @@ export function registerApiRoutes(app: Express): void {
       return;
     }
 
+    // Admin-restricted manual Employee ID editing
+    let nextEmployeeNumber = String(existing['employee_number']);
+    let employeeNumberChanged = false;
+    if (body['employee_number'] !== undefined) {
+      const requestedEmpNum = String(body['employee_number'] || '').trim();
+      if (requestedEmpNum !== nextEmployeeNumber) {
+        if (!req.authUser?.permissions.includes('admin:config')) {
+          res.status(403).json({ error: 'Only administrators (admin:config) can manually change an Employee ID number' });
+          return;
+        }
+        if (!requestedEmpNum || requestedEmpNum.length > 40) {
+          res.status(400).json({ error: 'Employee ID number must be between 1 and 40 characters' });
+          return;
+        }
+        const conflict = db
+          .prepare('SELECT id FROM employees WHERE employee_number = ? AND id != ?')
+          .get(requestedEmpNum, id);
+        if (conflict) {
+          res.status(409).json({ error: `Employee ID "${requestedEmpNum}" is already assigned to another employee` });
+          return;
+        }
+        nextEmployeeNumber = requestedEmpNum;
+        employeeNumberChanged = true;
+      }
+    }
+
+    // Optional work email update with uniqueness validation
+    let nextWorkEmail = String(existing['work_email']);
+    if (body['work_email'] !== undefined) {
+      const requestedEmail = String(body['work_email'] || '').trim().toLowerCase();
+      if (!requestedEmail || !requestedEmail.includes('@')) {
+        res.status(400).json({ error: 'A valid work email address is required' });
+        return;
+      }
+      if (requestedEmail !== nextWorkEmail.toLowerCase()) {
+        const emailConflict = db
+          .prepare('SELECT id FROM employees WHERE LOWER(work_email) = ? AND id != ?')
+          .get(requestedEmail, id);
+        if (emailConflict) {
+          res.status(409).json({ error: 'Another employee already uses this work email address' });
+          return;
+        }
+        nextWorkEmail = requestedEmail;
+      }
+    }
+
+    // Optional PII banking/SSN validation before write
+    const hasPiiWrite = Boolean(req.authUser?.permissions.includes('pii:write'));
+    let ssnUpdate: { enc: string; last4: string } | null = null;
+    if (typeof body['ssn'] === 'string' && body['ssn'].trim()) {
+      if (!hasPiiWrite) {
+        res.status(403).json({ error: 'Insufficient permissions (pii:write) to update SSN' });
+        return;
+      }
+      const digits = body['ssn'].replace(/\D/g, '');
+      if (digits.length !== 9) {
+        res.status(400).json({ error: 'SSN must contain 9 digits' });
+        return;
+      }
+      ssnUpdate = {
+        enc: encryptField(`${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`),
+        last4: digits.slice(5),
+      };
+    }
+
+    let bankUpdate: { name: string; routingEnc: string; accountEnc: string; last4: string; accountType: string } | null = null;
+    if (typeof body['bank_account'] === 'string' && body['bank_account'].trim()) {
+      if (!hasPiiWrite) {
+        res.status(403).json({ error: 'Insufficient permissions (pii:write) to update direct deposit details' });
+        return;
+      }
+      const acctDigits = body['bank_account'].replace(/\s+/g, '');
+      const routingDigits = String(body['bank_routing'] || '').replace(/\D/g, '');
+      if (routingDigits.length !== 9) {
+        res.status(400).json({ error: 'Bank routing number must contain 9 digits' });
+        return;
+      }
+      bankUpdate = {
+        name: String(body['bank_name'] || existing['bank_name'] || 'Bank Account').trim(),
+        routingEnc: encryptField(routingDigits),
+        accountEnc: encryptField(acctDigits),
+        last4: acctDigits.slice(-4),
+        accountType: body['bank_account_type'] === 'savings' ? 'savings' : 'checking',
+      };
+    }
+
     const now = new Date().toISOString();
+    const cleanOpt = (key: string): string | null => {
+      if (body[key] === undefined) return existing[key] ? String(existing[key]) : null;
+      const val = String(body[key] || '').trim();
+      return val || null;
+    };
+
     db.prepare(
       `UPDATE employees
-       SET first_name = ?, last_name = ?, personal_email = ?, phone = ?, job_title = ?,
+       SET employee_number = ?, first_name = ?, last_name = ?, work_email = ?,
+           personal_email = ?, phone = ?, job_title = ?,
            department_id = ?, cost_center_id = ?, classification_id = ?, manager_id = ?,
-           employment_status = ?, hire_date = ?, address_line1 = ?, city = ?, state = ?, postal_code = ?,
+           employment_status = ?, hire_date = ?, termination_date = ?,
+           address_line1 = ?, city = ?, state = ?, postal_code = ?,
            custom_fields_json = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
+      nextEmployeeNumber,
       String(body['first_name'] || existing['first_name']).trim(),
       String(body['last_name'] || existing['last_name']).trim(),
-      body['personal_email'] !== undefined ? (body['personal_email'] || null) : existing['personal_email'],
-      body['phone'] !== undefined ? (body['phone'] || null) : existing['phone'],
-      body['job_title'] !== undefined ? (body['job_title'] || null) : existing['job_title'],
+      nextWorkEmail,
+      cleanOpt('personal_email'),
+      cleanOpt('phone'),
+      cleanOpt('job_title'),
       body['department_id'] !== undefined ? (body['department_id'] || null) : existing['department_id'],
       body['cost_center_id'] !== undefined ? (body['cost_center_id'] || null) : existing['cost_center_id'],
       body['classification_id'] !== undefined ? (body['classification_id'] || null) : existing['classification_id'],
       managerId,
       String(body['employment_status'] || existing['employment_status']),
       String(body['hire_date'] || existing['hire_date'] || now.slice(0, 10)),
-      body['address_line1'] !== undefined ? (body['address_line1'] || null) : existing['address_line1'],
-      body['city'] !== undefined ? (body['city'] || null) : existing['city'],
-      body['state'] !== undefined ? (body['state'] || null) : existing['state'],
-      body['postal_code'] !== undefined ? (body['postal_code'] || null) : existing['postal_code'],
+      cleanOpt('termination_date'),
+      cleanOpt('address_line1'),
+      cleanOpt('city'),
+      cleanOpt('state'),
+      cleanOpt('postal_code'),
       JSON.stringify(body['custom_fields'] ?? JSON.parse(String(existing['custom_fields_json'] || '{}'))),
       now,
       id,
     );
 
-    if (typeof body['ssn'] === 'string' && body['ssn'].trim() && req.authUser?.permissions.includes('pii:write')) {
-      const digits = body['ssn'].replace(/\D/g, '');
-      if (digits.length === 9) {
-        db.prepare('UPDATE employees SET ssn_enc = ?, ssn_last4 = ? WHERE id = ?').run(
-          encryptField(`${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`),
-          digits.slice(5),
-          id,
-        );
-      }
+    if (ssnUpdate) {
+      db.prepare('UPDATE employees SET ssn_enc = ?, ssn_last4 = ?, updated_at = ? WHERE id = ?').run(
+        ssnUpdate.enc,
+        ssnUpdate.last4,
+        now,
+        id,
+      );
+    }
+
+    if (bankUpdate) {
+      db.prepare(
+        `UPDATE employees
+         SET bank_name = ?, bank_routing_enc = ?, bank_account_enc = ?, bank_account_last4 = ?, bank_account_type = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        bankUpdate.name,
+        bankUpdate.routingEnc,
+        bankUpdate.accountEnc,
+        bankUpdate.last4,
+        bankUpdate.accountType,
+        now,
+        id,
+      );
     }
 
     writeAuditLog({
       actorUserId: req.authUser?.id,
       actorEmail: req.authUser?.email,
       actorRole: req.authUser?.role_name,
-      action: 'EMPLOYEE_UPDATED',
+      action: employeeNumberChanged ? 'EMPLOYEE_NUMBER_CHANGED' : 'EMPLOYEE_UPDATED',
       resourceType: 'employee',
       resourceId: id,
       ipAddress: req.ip,
+      details: {
+        ...(employeeNumberChanged
+          ? { old_employee_number: existing['employee_number'], new_employee_number: nextEmployeeNumber }
+          : {}),
+        updated_ssn: Boolean(ssnUpdate),
+        updated_bank: Boolean(bankUpdate),
+      },
+    });
+    res.json({ ok: true, employee_number: nextEmployeeNumber });
+  });
+
+  app.delete('/api/employees/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const id = req.params['id'];
+    if (req.authUser?.employee_id === id) {
+      res.status(400).json({ error: 'Cannot delete the employee record linked to your own active account' });
+      return;
+    }
+    const existing = db.prepare('SELECT id, employee_number, first_name, last_name FROM employees WHERE id = ?').get(id) as
+      | { id: string; employee_number: string; first_name: string; last_name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Employee not found' });
+      return;
+    }
+    const tx = db.transaction(() => {
+      db.prepare('UPDATE employees SET manager_id = NULL WHERE manager_id = ?').run(id);
+      db.prepare('UPDATE users SET employee_id = NULL WHERE employee_id = ?').run(id);
+      db.prepare('DELETE FROM employee_associations WHERE employee_id = ? OR target_employee_id = ?').run(id, id);
+      db.prepare('DELETE FROM payroll_profiles WHERE employee_id = ?').run(id);
+      db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+    });
+    tx();
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'EMPLOYEE_DELETED',
+      resourceType: 'employee',
+      resourceId: id,
+      ipAddress: req.ip,
+      details: {
+        employee_number: existing.employee_number,
+        name: `${existing.first_name} ${existing.last_name}`.trim(),
+      },
     });
     res.json({ ok: true });
   });
@@ -682,6 +1038,41 @@ export function registerApiRoutes(app: Express): void {
       details: { employee_id: empId, target_label },
     });
     res.status(201).json({ id });
+  });
+
+  app.put('/api/associations/:assocId', requireAuth, requirePermission('directory:write'), (req: AuthenticatedRequest, res) => {
+    const assocId = req.params['assocId'];
+    const existing = db.prepare('SELECT id FROM employee_associations WHERE id = ?').get(assocId);
+    if (!existing) {
+      res.status(404).json({ error: 'Association not found' });
+      return;
+    }
+    const { association_type_id, target_employee_id, target_label, notes } = req.body as {
+      association_type_id?: string;
+      target_employee_id?: string | null;
+      target_label?: string;
+      notes?: string;
+    };
+    if (!association_type_id || !target_label?.trim()) {
+      res.status(400).json({ error: 'Association type and label are required' });
+      return;
+    }
+    db.prepare(
+      `UPDATE employee_associations
+       SET association_type_id = ?, target_employee_id = ?, target_label = ?, notes = ?
+       WHERE id = ?`,
+    ).run(association_type_id, target_employee_id || null, target_label.trim(), notes?.trim() || '', assocId);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'EMPLOYEE_ASSOCIATION_UPDATED',
+      resourceType: 'employee_association',
+      resourceId: assocId,
+      ipAddress: req.ip,
+      details: { target_label: target_label.trim() },
+    });
+    res.json({ ok: true });
   });
 
   app.delete('/api/associations/:assocId', requireAuth, requirePermission('directory:write'), (req: AuthenticatedRequest, res) => {
@@ -1123,6 +1514,89 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id: esignId });
   });
 
+  app.put('/api/workflows/:id', requireAuth, requirePermission('workflows:write'), (req: AuthenticatedRequest, res) => {
+    const isAdminOrHr =
+      req.authUser?.permissions.includes('directory:write') || req.authUser?.permissions.includes('admin:config');
+    if (!isAdminOrHr) {
+      res.status(403).json({ error: 'Only HR or administrators can edit workflow details' });
+      return;
+    }
+    const existing = db.prepare('SELECT * FROM workflows WHERE id = ?').get(req.params['id']) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    const body = req.body as {
+      title?: string;
+      effective_date?: string | null;
+      target_department_id?: string | null;
+      target_classification_id?: string | null;
+      target_job_title?: string | null;
+      notes?: string;
+      status?: string;
+      enforce_sequence?: boolean;
+    };
+    const allowedStatuses = ['open', 'in_progress', 'completed', 'cancelled'];
+    const nextStatus = body.status && allowedStatuses.includes(body.status) ? body.status : String(existing['status']);
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE workflows
+       SET title = ?, effective_date = ?, target_department_id = ?, target_classification_id = ?,
+           target_job_title = ?, notes = ?, status = ?, enforce_sequence = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      body.title?.trim() || String(existing['title']),
+      body.effective_date !== undefined ? (body.effective_date || null) : existing['effective_date'],
+      body.target_department_id !== undefined ? (body.target_department_id || null) : existing['target_department_id'],
+      body.target_classification_id !== undefined ? (body.target_classification_id || null) : existing['target_classification_id'],
+      body.target_job_title !== undefined ? (body.target_job_title?.trim() || null) : existing['target_job_title'],
+      body.notes !== undefined ? body.notes : existing['notes'],
+      nextStatus,
+      body.enforce_sequence !== undefined ? (body.enforce_sequence ? 1 : 0) : existing['enforce_sequence'],
+      now,
+      req.params['id'],
+    );
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'WORKFLOW_UPDATED',
+      resourceType: 'workflow',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { status: nextStatus },
+    });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/workflows/:id', requireAuth, requirePermission('workflows:write'), (req: AuthenticatedRequest, res) => {
+    const isAdminOrHr =
+      req.authUser?.permissions.includes('directory:write') || req.authUser?.permissions.includes('admin:config');
+    if (!isAdminOrHr) {
+      res.status(403).json({ error: 'Only HR or administrators can delete workflows' });
+      return;
+    }
+    const existing = db.prepare('SELECT id, title FROM workflows WHERE id = ?').get(req.params['id']) as
+      | { id: string; title: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    db.prepare('DELETE FROM workflows WHERE id = ?').run(existing.id);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'WORKFLOW_DELETED',
+      resourceType: 'workflow',
+      resourceId: existing.id,
+      ipAddress: req.ip,
+      details: { title: existing.title },
+    });
+    res.json({ ok: true });
+  });
+
   // Secure Document Vault (Encrypted at rest with AES-256-GCM)
   app.get('/api/documents', requireAuth, requirePermission('vault:read'), (req: AuthenticatedRequest, res) => {
     const canSeeAll = req.authUser?.permissions.includes('vault:verify') || req.authUser?.permissions.includes('admin:config');
@@ -1296,6 +1770,45 @@ export function registerApiRoutes(app: Express): void {
       resourceId: req.params['id'],
       ipAddress: req.ip,
       details: { status },
+    });
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/documents/:id', requireAuth, requirePermission('vault:verify'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id, title, doc_category, employee_id FROM secure_documents WHERE id = ?').get(req.params['id']) as
+      | { id: string; title: string; doc_category: string; employee_id: string | null }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    const { title, doc_category, employee_id } = (req.body || {}) as {
+      title?: string;
+      doc_category?: string;
+      employee_id?: string | null;
+    };
+    const nextTitle = title !== undefined ? title.trim() : existing.title;
+    const nextCat = doc_category !== undefined ? doc_category.trim() : existing.doc_category;
+    const nextEmp = employee_id !== undefined ? (employee_id || null) : existing.employee_id;
+    if (!nextTitle || !nextCat) {
+      res.status(400).json({ error: 'Document title and category are required' });
+      return;
+    }
+    db.prepare('UPDATE secure_documents SET title = ?, doc_category = ?, employee_id = ? WHERE id = ?').run(
+      nextTitle,
+      nextCat,
+      nextEmp,
+      existing.id,
+    );
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'VAULT_DOCUMENT_METADATA_UPDATED',
+      resourceType: 'secure_document',
+      resourceId: existing.id,
+      ipAddress: req.ip,
+      details: { title: nextTitle, doc_category: nextCat },
     });
     res.json({ ok: true });
   });
@@ -1688,6 +2201,47 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id });
   });
 
+  app.put('/api/admin/departments/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id FROM departments WHERE id = ?').get(req.params['id']);
+    if (!existing) {
+      res.status(404).json({ error: 'Department not found' });
+      return;
+    }
+    const { code, name, cost_center_id, active } = req.body as {
+      code?: string;
+      name?: string;
+      cost_center_id?: string | null;
+      active?: boolean;
+    };
+    if (!code?.trim() || !name?.trim()) {
+      res.status(400).json({ error: 'Department code and name are required' });
+      return;
+    }
+    try {
+      db.prepare('UPDATE departments SET code = ?, name = ?, cost_center_id = ?, active = COALESCE(?, active) WHERE id = ?').run(
+        code.trim().toUpperCase(),
+        name.trim(),
+        cost_center_id || null,
+        active === undefined ? null : active ? 1 : 0,
+        req.params['id'],
+      );
+    } catch {
+      res.status(409).json({ error: 'Department code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'DEPARTMENT_UPDATED',
+      resourceType: 'department',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), name: name.trim() },
+    });
+    res.json({ ok: true });
+  });
+
   app.delete('/api/admin/departments/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM departments WHERE id = ?').run(req.params['id']);
     writeAuditLog({
@@ -1735,8 +2289,60 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id });
   });
 
+  app.put('/api/admin/cost-centers/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id FROM cost_centers WHERE id = ?').get(req.params['id']);
+    if (!existing) {
+      res.status(404).json({ error: 'Cost center not found' });
+      return;
+    }
+    const { code, name, budget_annual, active } = req.body as {
+      code?: string;
+      name?: string;
+      budget_annual?: number;
+      active?: boolean;
+    };
+    if (!code?.trim() || !name?.trim()) {
+      res.status(400).json({ error: 'Cost center code and name are required' });
+      return;
+    }
+    try {
+      db.prepare(
+        'UPDATE cost_centers SET code = ?, name = ?, budget_annual = ?, active = COALESCE(?, active) WHERE id = ?',
+      ).run(
+        code.trim().toUpperCase(),
+        name.trim(),
+        Math.max(0, Number(budget_annual) || 0),
+        active === undefined ? null : active ? 1 : 0,
+        req.params['id'],
+      );
+    } catch {
+      res.status(409).json({ error: 'Cost center code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'COST_CENTER_UPDATED',
+      resourceType: 'cost_center',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), name: name.trim() },
+    });
+    res.json({ ok: true });
+  });
+
   app.delete('/api/admin/cost-centers/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM cost_centers WHERE id = ?').run(req.params['id']);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'COST_CENTER_DELETED',
+      resourceType: 'cost_center',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+    });
     res.json({ ok: true });
   });
 
@@ -1784,8 +2390,67 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id });
   });
 
+  app.put('/api/admin/classifications/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id FROM classifications WHERE id = ?').get(req.params['id']);
+    if (!existing) {
+      res.status(404).json({ error: 'Classification not found' });
+      return;
+    }
+    const { code, name, pay_basis, benefits_eligible, overtime_eligible, active } = req.body as {
+      code?: string;
+      name?: string;
+      pay_basis?: string;
+      benefits_eligible?: boolean;
+      overtime_eligible?: boolean;
+      active?: boolean;
+    };
+    if (!code?.trim() || !name?.trim()) {
+      res.status(400).json({ error: 'Classification code and name are required' });
+      return;
+    }
+    const resolvedBasis = pay_basis === 'hourly' ? 'hourly' : pay_basis === 'unpaid' ? 'unpaid' : 'salary';
+    try {
+      db.prepare(
+        `UPDATE classifications
+         SET code = ?, name = ?, pay_basis = ?, benefits_eligible = ?, overtime_eligible = ?, active = COALESCE(?, active)
+         WHERE id = ?`,
+      ).run(
+        code.trim().toUpperCase(),
+        name.trim(),
+        resolvedBasis,
+        resolvedBasis === 'unpaid' ? 0 : benefits_eligible !== false ? 1 : 0,
+        resolvedBasis === 'unpaid' ? 0 : overtime_eligible ? 1 : 0,
+        active === undefined ? null : active ? 1 : 0,
+        req.params['id'],
+      );
+    } catch {
+      res.status(409).json({ error: 'Classification code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'CLASSIFICATION_UPDATED',
+      resourceType: 'classification',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), name: name.trim(), pay_basis: resolvedBasis },
+    });
+    res.json({ ok: true });
+  });
+
   app.delete('/api/admin/classifications/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM classifications WHERE id = ?').run(req.params['id']);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'CLASSIFICATION_DELETED',
+      resourceType: 'classification',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+    });
     res.json({ ok: true });
   });
 
@@ -1836,8 +2501,61 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id });
   });
 
+  app.put('/api/admin/custom-fields/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id, field_key FROM custom_field_definitions WHERE id = ?').get(req.params['id']) as
+      | { id: string; field_key: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Custom field not found' });
+      return;
+    }
+    const { label, field_type, options, required, sensitive } = req.body as {
+      label?: string;
+      field_type?: string;
+      options?: string[];
+      required?: boolean;
+      sensitive?: boolean;
+    };
+    if (!label?.trim()) {
+      res.status(400).json({ error: 'Field label is required' });
+      return;
+    }
+    db.prepare(
+      `UPDATE custom_field_definitions
+       SET label = ?, field_type = ?, options_json = ?, required = ?, sensitive = ?
+       WHERE id = ?`,
+    ).run(
+      label.trim(),
+      ['text', 'number', 'date', 'select', 'boolean'].includes(field_type || '') ? field_type : 'text',
+      JSON.stringify(Array.isArray(options) ? options : []),
+      required ? 1 : 0,
+      sensitive ? 1 : 0,
+      existing.id,
+    );
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'CUSTOM_FIELD_UPDATED',
+      resourceType: 'custom_field',
+      resourceId: existing.id,
+      ipAddress: req.ip,
+      details: { field_key: existing.field_key, label: label.trim() },
+    });
+    res.json({ ok: true });
+  });
+
   app.delete('/api/admin/custom-fields/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM custom_field_definitions WHERE id = ?').run(req.params['id']);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'CUSTOM_FIELD_DELETED',
+      resourceType: 'custom_field',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+    });
     res.json({ ok: true });
   });
 
@@ -1869,11 +2587,71 @@ export function registerApiRoutes(app: Express): void {
       res.status(409).json({ error: 'Association type code already exists' });
       return;
     }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'ASSOCIATION_TYPE_CREATED',
+      resourceType: 'association_type',
+      resourceId: id,
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), label: label.trim() },
+    });
     res.status(201).json({ id });
   });
 
-  app.delete('/api/admin/association-types/:id', requireAuth, requirePermission('admin:config'), (req, res) => {
+  app.put('/api/admin/association-types/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id FROM association_types WHERE id = ?').get(req.params['id']);
+    if (!existing) {
+      res.status(404).json({ error: 'Association type not found' });
+      return;
+    }
+    const { code, label, target_kind, description } = req.body as {
+      code?: string;
+      label?: string;
+      target_kind?: string;
+      description?: string;
+    };
+    if (!code?.trim() || !label?.trim()) {
+      res.status(400).json({ error: 'Association code and label are required' });
+      return;
+    }
+    try {
+      db.prepare('UPDATE association_types SET code = ?, label = ?, target_kind = ?, description = ? WHERE id = ?').run(
+        code.trim().toUpperCase(),
+        label.trim(),
+        ['employee', 'asset', 'project', 'external'].includes(target_kind || '') ? target_kind : 'employee',
+        description?.trim() || '',
+        req.params['id'],
+      );
+    } catch {
+      res.status(409).json({ error: 'Association type code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'ASSOCIATION_TYPE_UPDATED',
+      resourceType: 'association_type',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), label: label.trim() },
+    });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/association-types/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM association_types WHERE id = ?').run(req.params['id']);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'ASSOCIATION_TYPE_DELETED',
+      resourceType: 'association_type',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+    });
     res.json({ ok: true });
   });
 
@@ -1929,6 +2707,63 @@ export function registerApiRoutes(app: Express): void {
     res.status(201).json({ id });
   });
 
+  app.put('/api/admin/pay-grades/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id FROM pay_grades WHERE id = ?').get(req.params['id']);
+    if (!existing) {
+      res.status(404).json({ error: 'Pay grade not found' });
+      return;
+    }
+    const { code, title, pay_basis, min_rate, mid_rate, max_rate, steps, active } = req.body as {
+      code?: string;
+      title?: string;
+      pay_basis?: string;
+      min_rate?: number;
+      mid_rate?: number;
+      max_rate?: number;
+      steps?: Array<{ step: number; rate: number }>;
+      active?: boolean;
+    };
+    if (!code?.trim() || !title?.trim()) {
+      res.status(400).json({ error: 'Pay grade code and title are required' });
+      return;
+    }
+    const resolvedBasis = pay_basis === 'hourly' ? 'hourly' : pay_basis === 'unpaid' ? 'unpaid' : 'salary';
+    const minVal = resolvedBasis === 'unpaid' ? 0 : Math.max(0, Number(min_rate) || 0);
+    const midVal = resolvedBasis === 'unpaid' ? 0 : Math.max(0, Number(mid_rate) || 0);
+    const maxVal = resolvedBasis === 'unpaid' ? 0 : Math.max(0, Number(max_rate) || 0);
+    try {
+      db.prepare(
+        `UPDATE pay_grades
+         SET code = ?, title = ?, pay_basis = ?, min_rate = ?, mid_rate = ?, max_rate = ?, steps_json = ?, active = COALESCE(?, active)
+         WHERE id = ?`,
+      ).run(
+        code.trim().toUpperCase(),
+        title.trim(),
+        resolvedBasis,
+        minVal,
+        midVal,
+        maxVal,
+        JSON.stringify(Array.isArray(steps) ? steps : []),
+        active === undefined ? null : active ? 1 : 0,
+        req.params['id'],
+      );
+    } catch {
+      res.status(409).json({ error: 'Pay grade code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'PAY_GRADE_UPDATED',
+      resourceType: 'pay_grade',
+      resourceId: req.params['id'],
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), pay_basis: resolvedBasis },
+    });
+    res.json({ ok: true });
+  });
+
   app.delete('/api/admin/pay-grades/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
     db.prepare('DELETE FROM pay_grades WHERE id = ?').run(req.params['id']);
     writeAuditLog({
@@ -1943,24 +2778,52 @@ export function registerApiRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  // Job Titles CRUD
-  app.post('/api/admin/job-titles', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+  // Job Titles CRUD (creation allowed for Admin, HR directory writers, and Recruiters for quick-add standardization)
+  app.post('/api/admin/job-titles', requireAuth, (req: AuthenticatedRequest, res) => {
+    const perms = req.authUser?.permissions || [];
+    const canCreateJobTitle =
+      perms.includes('admin:config') || perms.includes('directory:write') || perms.includes('recruiting:post');
+    if (!canCreateJobTitle) {
+      res.status(403).json({ error: 'Insufficient permissions to add job titles' });
+      return;
+    }
     const { code, title, department_id, pay_grade_id } = req.body as {
       code?: string;
       title?: string;
       department_id?: string;
       pay_grade_id?: string;
     };
-    if (!code?.trim() || !title?.trim()) {
-      res.status(400).json({ error: 'Job title code and title are required' });
+    const cleanTitle = (title || '').trim();
+    if (!cleanTitle) {
+      res.status(400).json({ error: 'Job title is required' });
       return;
     }
+
+    // Auto-generate a unique uppercase code when omitted (e.g. from inline Quick-Add)
+    let resolvedCode = (code || '').trim().toUpperCase();
+    if (!resolvedCode) {
+      const words = cleanTitle.replace(/[^a-zA-Z0-9\s]/g, ' ').trim().split(/\s+/).filter(Boolean);
+      const baseCode =
+        words.length >= 2
+          ? words
+              .slice(0, 4)
+              .map((w) => w.slice(0, 3).toUpperCase())
+              .join('-')
+          : (words[0] || 'TITLE').slice(0, 10).toUpperCase();
+      resolvedCode = baseCode;
+      let suffix = 2;
+      while (db.prepare('SELECT id FROM job_titles WHERE code = ?').get(resolvedCode)) {
+        resolvedCode = `${baseCode}-${suffix}`;
+        suffix += 1;
+      }
+    }
+
     const id = `jt_${crypto.randomBytes(6).toString('hex')}`;
     try {
       db.prepare(
         `INSERT INTO job_titles (id, code, title, department_id, pay_grade_id, active, created_at)
          VALUES (?, ?, ?, ?, ?, 1, ?)`,
-      ).run(id, code.trim().toUpperCase(), title.trim(), department_id || null, pay_grade_id || null, new Date().toISOString());
+      ).run(id, resolvedCode, cleanTitle, department_id || null, pay_grade_id || null, new Date().toISOString());
     } catch {
       res.status(409).json({ error: 'Job title code already exists' });
       return;
@@ -1973,9 +2836,77 @@ export function registerApiRoutes(app: Express): void {
       resourceType: 'job_title',
       resourceId: id,
       ipAddress: req.ip,
-      details: { code: code.trim().toUpperCase(), title: title.trim() },
+      details: { code: resolvedCode, title: cleanTitle },
     });
-    res.status(201).json({ id });
+    res.status(201).json({
+      id,
+      code: resolvedCode,
+      title: cleanTitle,
+      department_id: department_id || null,
+      pay_grade_id: pay_grade_id || null,
+      active: 1,
+    });
+  });
+
+  app.put('/api/admin/job-titles/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const existing = db.prepare('SELECT id, title FROM job_titles WHERE id = ?').get(req.params['id']) as
+      | { id: string; title: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Job title not found' });
+      return;
+    }
+    const { code, title, department_id, pay_grade_id, active, sync_employees } = req.body as {
+      code?: string;
+      title?: string;
+      department_id?: string | null;
+      pay_grade_id?: string | null;
+      active?: boolean;
+      sync_employees?: boolean;
+    };
+    if (!code?.trim() || !title?.trim()) {
+      res.status(400).json({ error: 'Job title code and title are required' });
+      return;
+    }
+    const cleanTitle = title.trim();
+    try {
+      const tx = db.transaction(() => {
+        db.prepare(
+          `UPDATE job_titles
+           SET code = ?, title = ?, department_id = ?, pay_grade_id = ?, active = COALESCE(?, active)
+           WHERE id = ?`,
+        ).run(
+          code.trim().toUpperCase(),
+          cleanTitle,
+          department_id || null,
+          pay_grade_id || null,
+          active === undefined ? null : active ? 1 : 0,
+          existing.id,
+        );
+        if (sync_employees && existing.title !== cleanTitle) {
+          db.prepare('UPDATE employees SET job_title = ?, updated_at = ? WHERE job_title = ?').run(
+            cleanTitle,
+            new Date().toISOString(),
+            existing.title,
+          );
+        }
+      });
+      tx();
+    } catch {
+      res.status(409).json({ error: 'Job title code already exists' });
+      return;
+    }
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'JOB_TITLE_UPDATED',
+      resourceType: 'job_title',
+      resourceId: existing.id,
+      ipAddress: req.ip,
+      details: { code: code.trim().toUpperCase(), old_title: existing.title, title: cleanTitle, sync_employees: Boolean(sync_employees) },
+    });
+    res.json({ ok: true });
   });
 
   app.delete('/api/admin/job-titles/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
@@ -2525,29 +3456,127 @@ export function registerApiRoutes(app: Express): void {
   });
 
   app.patch('/api/admin/users/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
-    const { role_id, status, employee_id } = req.body as { role_id?: string; status?: string; employee_id?: string | null };
-    const existing = db.prepare('SELECT id, role_id, status FROM users WHERE id = ?').get(req.params['id']) as
-      | { id: string; role_id: string; status: string }
+    const { display_name, email, role_id, status, employee_id, new_password } = req.body as {
+      display_name?: string;
+      email?: string;
+      role_id?: string;
+      status?: string;
+      employee_id?: string | null;
+      new_password?: string;
+    };
+    const existing = db
+      .prepare('SELECT id, email, display_name, role_id, status, employee_id FROM users WHERE id = ?')
+      .get(req.params['id']) as
+      | { id: string; email: string; display_name: string; role_id: string; status: string; employee_id: string | null }
       | undefined;
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
-    db.prepare('UPDATE users SET role_id = COALESCE(?, role_id), status = COALESCE(?, status), employee_id = COALESCE(?, employee_id) WHERE id = ?').run(
-      role_id || null,
-      status || null,
-      employee_id === undefined ? null : employee_id,
-      req.params['id'],
-    );
+
+    const nextRoleId = role_id || existing.role_id;
+    const nextStatus = status || existing.status;
+    if (existing.role_id === 'super_admin' && (nextRoleId !== 'super_admin' || nextStatus !== 'active')) {
+      const otherAdmins = (
+        db
+          .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_id = 'super_admin' AND status = 'active' AND id != ?")
+          .get(existing.id) as { cnt: number }
+      ).cnt;
+      if (otherAdmins === 0) {
+        res.status(400).json({ error: 'Cannot demote or deactivate the last active Super Admin account' });
+        return;
+      }
+    }
+
+    const nextEmail = email !== undefined ? email.trim().toLowerCase() : existing.email;
+    if (!nextEmail || !nextEmail.includes('@')) {
+      res.status(400).json({ error: 'Valid email address is required' });
+      return;
+    }
+    const nextName = display_name !== undefined ? display_name.trim() : existing.display_name;
+    if (!nextName) {
+      res.status(400).json({ error: 'Display name is required' });
+      return;
+    }
+    if (new_password !== undefined && new_password.length > 0 && new_password.length < 10) {
+      res.status(400).json({ error: 'New password must be at least 10 characters' });
+      return;
+    }
+
+    const nextEmpId = employee_id === undefined ? existing.employee_id : employee_id || null;
+
+    try {
+      db.prepare(
+        `UPDATE users
+         SET display_name = ?, email = ?, role_id = ?, status = ?, employee_id = ?
+         WHERE id = ?`,
+      ).run(nextName, nextEmail, nextRoleId, nextStatus, nextEmpId, existing.id);
+
+      if (new_password && new_password.length >= 10) {
+        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(new_password), existing.id);
+      }
+      if (nextStatus !== 'active') {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(existing.id);
+      }
+    } catch {
+      res.status(409).json({ error: 'Another user account already uses that email address' });
+      return;
+    }
+
     writeAuditLog({
       actorUserId: req.authUser?.id,
       actorEmail: req.authUser?.email,
       actorRole: req.authUser?.role_name,
       action: 'USER_ACCESS_UPDATED',
       resourceType: 'user',
-      resourceId: req.params['id'],
+      resourceId: existing.id,
       ipAddress: req.ip,
-      details: { role_id, status },
+      details: {
+        email: nextEmail,
+        role_id: nextRoleId,
+        status: nextStatus,
+        employee_id: nextEmpId,
+        password_reset: Boolean(new_password && new_password.length >= 10),
+      },
+    });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/users/:id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const targetId = req.params['id'];
+    if (targetId === req.authUser?.id || targetId === req.authUser?.impersonated_by?.id) {
+      res.status(400).json({ error: 'Cannot delete your own active administrator account' });
+      return;
+    }
+    const existing = db.prepare('SELECT id, email, role_id FROM users WHERE id = ?').get(targetId) as
+      | { id: string; email: string; role_id: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (existing.role_id === 'super_admin') {
+      const otherAdmins = (
+        db
+          .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role_id = 'super_admin' AND status = 'active' AND id != ?")
+          .get(existing.id) as { cnt: number }
+      ).cnt;
+      if (otherAdmins === 0) {
+        res.status(400).json({ error: 'Cannot delete the last active Super Admin account' });
+        return;
+      }
+    }
+    db.prepare('DELETE FROM sessions WHERE user_id = ? OR impersonated_by_user_id = ?').run(existing.id, existing.id);
+    db.prepare('DELETE FROM users WHERE id = ?').run(existing.id);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'USER_ACCOUNT_DELETED',
+      resourceType: 'user',
+      resourceId: existing.id,
+      ipAddress: req.ip,
+      details: { email: existing.email },
     });
     res.json({ ok: true });
   });

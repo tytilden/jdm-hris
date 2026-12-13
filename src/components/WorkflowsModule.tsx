@@ -6,8 +6,10 @@ import {
   Copy,
   FileSignature,
   Lock,
+  Pencil,
   Plus,
   Square,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -22,11 +24,13 @@ import type {
   WorkflowType,
 } from '../types.ts';
 import { CustomFormRenderer } from './CustomFormRenderer.tsx';
+import { JobTitleSelect } from './JobTitleSelect.tsx';
 import type { SignaturePayload } from './SignatureCapture.tsx';
 
 interface WorkflowsModuleProps {
   user: AuthUser;
   lookups: LookupsData | null;
+  onLookupsChanged?: () => Promise<void> | void;
 }
 
 function canUserActOnStep(user: AuthUser, step: WorkflowStep, wfEmployeeId: string | null): boolean {
@@ -55,7 +59,7 @@ function canUserActOnStep(user: AuthUser, step: WorkflowStep, wfEmployeeId: stri
   }
 }
 
-export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
+export function WorkflowsModule({ user, lookups, onLookupsChanged }: WorkflowsModuleProps) {
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
   const [filterType, setFilterType] = useState('');
@@ -65,6 +69,18 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showModal, setShowModal] = useState(false);
+
+  // Edit/delete workflow state
+  const [editingWf, setEditingWf] = useState<WorkflowRecord | null>(null);
+  const [editWfTitle, setEditWfTitle] = useState('');
+  const [editWfEffectiveDate, setEditWfEffectiveDate] = useState('');
+  const [editWfDeptId, setEditWfDeptId] = useState('');
+  const [editWfClassId, setEditWfClassId] = useState('');
+  const [editWfTitleTarget, setEditWfTitleTarget] = useState('');
+  const [editWfStatus, setEditWfStatus] = useState<WorkflowRecord['status']>('open');
+  const [editWfNotes, setEditWfNotes] = useState('');
+  const [editWfEnforceSeq, setEditWfEnforceSeq] = useState(false);
+  const [confirmDeleteWfId, setConfirmDeleteWfId] = useState<string | null>(null);
 
   // New workflow form
   const [wfType, setWfType] = useState<WorkflowType>('onboarding');
@@ -103,6 +119,11 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
   });
 
   const availableTemplates = (lookups?.workflowTemplates || []).filter((t) => t.workflow_type === wfType);
+  const previewTemplate =
+    (templateId ? availableTemplates.find((t) => t.id === templateId) : null) ||
+    availableTemplates.find((t) => Boolean(t.is_default)) ||
+    availableTemplates[0] ||
+    null;
   const canManage = user.permissions.includes('directory:write') || user.permissions.includes('admin:config');
   const canInitiate = user.permissions.includes('workflows:write') && (canManage || user.role_id === 'dept_manager');
 
@@ -256,6 +277,58 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
     }
   };
 
+  const openEditWorkflow = (wf: WorkflowRecord) => {
+    setEditingWf(wf);
+    setEditWfTitle(wf.title);
+    setEditWfEffectiveDate(wf.effective_date || '');
+    setEditWfDeptId(wf.target_department_id || '');
+    setEditWfClassId(wf.target_classification_id || '');
+    setEditWfTitleTarget(wf.target_job_title || '');
+    setEditWfStatus(wf.status);
+    setEditWfNotes(wf.notes || '');
+    setEditWfEnforceSeq(Boolean(wf.enforce_sequence));
+  };
+
+  const handleSaveEditWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingWf) return;
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch(`/api/workflows/${encodeURIComponent(editingWf.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: editWfTitle,
+          effective_date: editWfEffectiveDate || null,
+          target_department_id: editWfDeptId || null,
+          target_classification_id: editWfClassId || null,
+          target_job_title: editWfTitleTarget || null,
+          status: editWfStatus,
+          notes: editWfNotes,
+          enforce_sequence: editWfEnforceSeq,
+        }),
+      });
+      setEditingWf(null);
+      setMessage('Workflow updated.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update workflow');
+    }
+  };
+
+  const handleDeleteWorkflow = async (wfId: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch(`/api/workflows/${encodeURIComponent(wfId)}`, { method: 'DELETE' });
+      setConfirmDeleteWfId(null);
+      setMessage('Workflow deleted.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete workflow');
+    }
+  };
+
   const filtered = workflows.filter((w) => {
     if (filterType && w.workflow_type !== filterType) return false;
     if (filterStatus && w.status !== filterStatus) return false;
@@ -392,8 +465,49 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
                       {wf.enforce_sequence ? ' · Sequential Order Enforced' : ''}
                     </div>
                   </div>
-                  <div className="text-xs font-mono tabular-nums text-[#111827]">
-                    {doneCount}/{wf.steps.length} steps · <span className="uppercase">{wf.status}</span>
+                  <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-[#111827]">
+                    <span>
+                      {doneCount}/{wf.steps.length} steps · <span className="uppercase">{wf.status}</span>
+                    </span>
+                    {canManage && (
+                      <div className="inline-flex items-center gap-1 font-sans">
+                        <button
+                          type="button"
+                          onClick={() => openEditWorkflow(wf)}
+                          className="px-2 py-0.5 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] inline-flex items-center gap-1 text-[11px]"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        {confirmDeleteWfId === wf.id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteWorkflow(wf.id)}
+                              className="px-2 py-0.5 bg-red-700 text-white font-semibold text-[11px]"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteWfId(null)}
+                              className="px-2 py-0.5 border border-[#CBD5E1] bg-white text-[11px]"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteWfId(wf.id)}
+                            className="p-1 text-[#4B5563] hover:text-red-700"
+                            title="Delete workflow"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -564,15 +678,15 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
       {/* New Workflow Modal */}
       {showModal && (
         <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-xl bg-white border border-[#CBD5E1]">
-            <div className="px-4 py-2.5 bg-[#162B49] text-white flex items-center justify-between">
+          <div className="w-full max-w-2xl bg-white border border-[#CBD5E1] flex flex-col max-h-[92vh]">
+            <div className="px-4 py-2.5 bg-[#162B49] text-white flex items-center justify-between shrink-0">
               <h3 className="text-xs font-semibold">Launch Workflow / Approval Process</h3>
               <button type="button" onClick={() => setShowModal(false)}>
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleCreate} className="p-4 space-y-3 text-xs">
-              <div className="grid grid-cols-3 gap-3">
+            <form onSubmit={handleCreate} className="p-4 space-y-3 text-xs overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium mb-1">Process Type</label>
                   <select
@@ -616,6 +730,81 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
                     className="w-full h-8 px-2 border border-[#CBD5E1]"
                   />
                 </div>
+              </div>
+
+              {/* Live Template Preview Panel */}
+              <div className="bg-[#F6F8FA] border border-[#CBD5E1] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-[#162B49]">
+                      Template Preview: {previewTemplate ? previewTemplate.name : 'Standard Built-In Checklist'}
+                    </span>
+                    {previewTemplate?.description && (
+                      <div className="text-[11px] text-[#4B5563] mt-0.5">{previewTemplate.description}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                    <span className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] text-[#111827]">
+                      {previewTemplate ? `${previewTemplate.steps.length} STEPS` : 'BUILT-IN'}
+                    </span>
+                    {previewTemplate && (
+                      <span
+                        className={`px-1.5 py-0.5 border ${
+                          previewTemplate.enforce_sequence
+                            ? 'bg-amber-50 border-amber-300 text-amber-900'
+                            : 'bg-white border-[#CBD5E1] text-[#4B5563]'
+                        }`}
+                      >
+                        {previewTemplate.enforce_sequence ? 'SEQUENTIAL ORDER' : 'FLEXIBLE ORDER'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {previewTemplate && previewTemplate.steps.length > 0 ? (
+                  <ol className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                    {previewTemplate.steps.map((st, idx) => {
+                      const assignee =
+                        st.assigneeDisplay ||
+                        (st.assigneeRole === 'specific_role'
+                          ? st.assigneeRoleId || 'Role'
+                          : st.assigneeRole.toUpperCase());
+                      const linkedForm = st.requiredFormId
+                        ? lookups?.customForms.find((f) => f.id === st.requiredFormId)
+                        : null;
+                      const linkedLetter = st.letterTemplateId
+                        ? lookups?.letterTemplates.find((l) => l.id === st.letterTemplateId)
+                        : null;
+                      return (
+                        <li
+                          key={st.id || idx}
+                          className="bg-white border border-[#E2E8F0] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono font-semibold text-[#1D4E89] mr-1.5">{idx + 1}.</span>
+                            <span className="font-medium text-[#111827]">{st.title}</span>
+                            {linkedForm && (
+                              <span className="ml-1.5 text-[#4B5563]">· Form: {linkedForm.name}</span>
+                            )}
+                            {linkedLetter && (
+                              <span className="ml-1.5 text-[#4B5563]">· Letter: {linkedLetter.name}</span>
+                            )}
+                            {st.requiredDocCategory && (
+                              <span className="ml-1.5 text-[#4B5563]">· Doc: {st.requiredDocCategory}</span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[10px] text-[#4B5563] shrink-0">
+                            {(st.stepType || 'task').toUpperCase()} · {assignee}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                ) : (
+                  <div className="text-[11px] text-[#4B5563]">
+                    Uses the standard default steps for {wfType.replace(/_/g, ' ')}. Configure custom templates under Admin &gt; Workflow Templates.
+                  </div>
+                )}
               </div>
 
               {wfType === 'onboarding' ? (
@@ -714,18 +903,18 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
                   </div>
                   <div>
                     <label className="block font-medium mb-1">Target Job Title</label>
-                    <input
-                      type="text"
-                      list="wf-job-titles"
+                    <JobTitleSelect
                       value={targetTitle}
-                      onChange={(e) => setTargetTitle(e.target.value)}
-                      className="w-full h-8 px-2 border border-[#CBD5E1]"
+                      onChange={(val, rec) => {
+                        setTargetTitle(val);
+                        if (rec?.department_id && !targetDeptId) setTargetDeptId(rec.department_id);
+                      }}
+                      lookups={lookups}
+                      user={user}
+                      onLookupsChanged={onLookupsChanged}
+                      placeholder="Unchanged"
+                      defaultDepartmentId={targetDeptId}
                     />
-                    <datalist id="wf-job-titles">
-                      {lookups?.jobTitles.map((jt) => (
-                        <option key={jt.id} value={jt.title} />
-                      ))}
-                    </datalist>
                   </div>
                 </div>
               )}
@@ -796,6 +985,129 @@ export function WorkflowsModule({ user, lookups }: WorkflowsModuleProps) {
                 </button>
                 <button type="submit" className="px-4 h-8 bg-[#1D4E89] text-white font-semibold">
                   Submit &amp; Complete Step
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Edit Workflow Modal */}
+      {editingWf && (
+        <div className="fixed inset-0 bg-black/45 z-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl bg-white border border-[#CBD5E1]">
+            <div className="px-4 py-2.5 bg-[#162B49] text-white flex items-center justify-between">
+              <span className="text-xs font-semibold">Edit Workflow — {editingWf.title}</span>
+              <button type="button" onClick={() => setEditingWf(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditWorkflow} className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block font-medium mb-1">Workflow Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={editWfTitle}
+                  onChange={(e) => setEditWfTitle(e.target.value)}
+                  className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Status</label>
+                  <select
+                    value={editWfStatus}
+                    onChange={(e) => setEditWfStatus(e.target.value as WorkflowRecord['status'])}
+                    className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                  >
+                    <option value="open">Open</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="completed">Completed</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Effective Date</label>
+                  <input
+                    type="date"
+                    value={editWfEffectiveDate}
+                    onChange={(e) => setEditWfEffectiveDate(e.target.value)}
+                    className="w-full h-8 px-2 border border-[#CBD5E1] font-mono"
+                  />
+                </div>
+              </div>
+              {(editingWf.workflow_type === 'onboarding' || editingWf.workflow_type === 'position_change') && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block font-medium mb-1">Target Department</label>
+                    <select
+                      value={editWfDeptId}
+                      onChange={(e) => setEditWfDeptId(e.target.value)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                    >
+                      <option value="">Unchanged</option>
+                      {lookups?.departments.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Target Classification</label>
+                    <select
+                      value={editWfClassId}
+                      onChange={(e) => setEditWfClassId(e.target.value)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                    >
+                      <option value="">Unchanged</option>
+                      {lookups?.classifications.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Target Job Title</label>
+                    <JobTitleSelect
+                      value={editWfTitleTarget}
+                      onChange={(val) => setEditWfTitleTarget(val)}
+                      lookups={lookups}
+                      user={user}
+                      onLookupsChanged={onLookupsChanged}
+                      placeholder="Unchanged"
+                    />
+                  </div>
+                </div>
+              )}
+              <div>
+                <label className="block font-medium mb-1">Process Notes</label>
+                <textarea
+                  rows={2}
+                  value={editWfNotes}
+                  onChange={(e) => setEditWfNotes(e.target.value)}
+                  className="w-full p-2 border border-[#CBD5E1]"
+                />
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editWfEnforceSeq}
+                  onChange={(e) => setEditWfEnforceSeq(e.target.checked)}
+                />
+                <span>Enforce sequential step order</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setEditingWf(null)}
+                  className="px-4 h-8 border border-[#CBD5E1]"
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 h-8 bg-[#1D4E89] text-white font-semibold">
+                  Save Workflow
                 </button>
               </div>
             </form>

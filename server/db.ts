@@ -518,6 +518,7 @@ ensureColumn('users', 'email_verified', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('users', 'verification_token_hash', 'TEXT');
 ensureColumn('users', 'verification_expires_at', 'TEXT');
 ensureColumn('users', 'verification_sent_at', 'TEXT');
+ensureColumn('sessions', 'impersonated_by_user_id', 'TEXT');
 
 function seedMinimalOperationalDefaults(): void {
   const now = new Date().toISOString();

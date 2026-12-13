@@ -34,6 +34,11 @@ export interface AuthUser {
   employee_id: string | null;
   status: string;
   auth_method: 'local' | 'okta' | 'onboarding' | 'applicant';
+  impersonated_by?: {
+    id: string;
+    email: string;
+    display_name: string;
+  } | null;
 }
 
 export interface AuthStatusResponse {
@@ -651,4 +656,61 @@ export interface ApplicantProfileRecord {
   work_authorized: boolean;
   summary: string;
   updated_at: string | null;
+}
+
+export interface EmployeeAssociation {
+  id: string;
+  employee_id?: string;
+  association_type_id: string;
+  type_code: string;
+  type_label: string;
+  target_employee_id: string | null;
+  target_label: string | null;
+  target_first_name?: string | null;
+  target_last_name?: string | null;
+  notes: string | null;
+  created_at?: string;
+}
+
+export interface EmployeeFullProfileResponse {
+  employee: EmployeeRecord & {
+    cost_center_name?: string | null;
+    classification_pay_basis?: string | null;
+  };
+  manager: {
+    id: string;
+    employee_number: string;
+    first_name: string;
+    last_name: string;
+    job_title: string | null;
+    work_email: string;
+  } | null;
+  directReports: Array<{
+    id: string;
+    employee_number: string;
+    first_name: string;
+    last_name: string;
+    job_title: string | null;
+    employment_status: string;
+  }>;
+  linkedUser: {
+    id: string;
+    email: string;
+    display_name: string;
+    role_id: string;
+    role_name: string;
+    status: string;
+    email_verified: number;
+    okta_sub: string | null;
+    last_login_at: string | null;
+    created_at: string;
+  } | null;
+  associations: EmployeeAssociation[];
+  workflows: WorkflowRecord[];
+  documents: VaultDocument[];
+  esignRequests: EsignRequestRecord[];
+  formSubmissions: FormSubmissionRecord[];
+  payrollProfile: PayrollProfileRow | null;
+  recentPaystubs: PayrollItemRow[];
+  positionDescription: PositionDescriptionRecord | null;
 }

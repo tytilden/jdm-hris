@@ -23,6 +23,7 @@ import type {
   LookupsData,
 } from '../types.ts';
 import { CustomFormRenderer } from './CustomFormRenderer.tsx';
+import { JobTitleSelect } from './JobTitleSelect.tsx';
 import { SignatureCapture, type SignaturePayload } from './SignatureCapture.tsx';
 
 interface RecruitingModuleProps {
@@ -31,6 +32,7 @@ interface RecruitingModuleProps {
   initialApplyJobId?: string | null;
   onConsumedInitialJob?: () => void;
   onNavigate?: (tab: string) => void;
+  onLookupsChanged?: () => Promise<void> | void;
 }
 
 export function RecruitingModule({
@@ -39,6 +41,7 @@ export function RecruitingModule({
   initialApplyJobId,
   onConsumedInitialJob,
   onNavigate,
+  onLookupsChanged,
 }: RecruitingModuleProps) {
   const canPost = user.permissions.includes('recruiting:post') || user.permissions.includes('admin:config');
   const canReview = user.permissions.includes('recruiting:review') || user.permissions.includes('admin:config');
@@ -77,6 +80,11 @@ export function RecruitingModule({
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMessage(null);
+    setError(null);
+  }, [subTab]);
 
   // Apply modal state
   const [applyJob, setApplyJob] = useState<JobPostingRecord | null>(null);
@@ -628,8 +636,22 @@ export function RecruitingModule({
         </div>
       </div>
 
-      {message && <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-emerald-900">{message}</div>}
-      {error && <div className="bg-red-50 border border-red-300 px-4 py-2 text-red-900">{error}</div>}
+      {message && (
+        <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-emerald-900 flex items-center justify-between gap-2">
+          <span>{message}</span>
+          <button type="button" onClick={() => setMessage(null)} className="text-emerald-700 hover:text-emerald-900" aria-label="Dismiss message">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="bg-red-50 border border-red-300 px-4 py-2 text-red-900 flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)} className="text-red-700 hover:text-red-900" aria-label="Dismiss error">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Open Positions Board */}
       {subTab === 'board' && (
@@ -1473,28 +1495,24 @@ export function RecruitingModule({
                   />
                 </div>
                 <div>
-                  <label className="block font-medium mb-1">Configured Job Title</label>
-                  <select
+                  <label className="block font-medium mb-1">Standardized Job Title</label>
+                  <JobTitleSelect
+                    mode="id"
                     value={jobTitleId}
-                    onChange={(e) => {
-                      const val = e.target.value;
+                    lookups={lookups}
+                    user={user}
+                    placeholder="Select or add job title..."
+                    defaultDepartmentId={deptId}
+                    onLookupsChanged={onLookupsChanged}
+                    onChange={(val, jt) => {
                       setJobTitleId(val);
-                      const jt = lookups?.jobTitles.find((t) => t.id === val);
                       if (jt) {
                         if (!jobTitleInput) setJobTitleInput(jt.title);
                         if (jt.department_id) setDeptId(jt.department_id);
                         if (jt.pay_grade_id) setPgId(jt.pay_grade_id);
                       }
                     }}
-                    className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
-                  >
-                    <option value="">Custom Title</option>
-                    {lookups?.jobTitles.map((jt) => (
-                      <option key={jt.id} value={jt.id}>
-                        {jt.code} — {jt.title}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
               </div>
 

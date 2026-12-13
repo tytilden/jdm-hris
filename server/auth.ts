@@ -243,14 +243,20 @@ export function getStateCookieOptions(req: Request) {
   };
 }
 
-export function createSessionForUser(userId: string, authMethod: 'local' | 'okta' | 'onboarding' | 'applicant'): string {
+export function createSessionForUser(
+  userId: string,
+  authMethod: 'local' | 'okta' | 'onboarding' | 'applicant',
+  impersonatedByUserId: string | null = null,
+): string {
   const sessionId = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
   db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
   db.prepare(
-    'INSERT INTO sessions (id, user_id, auth_method, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(sessionId, userId, authMethod, now + SESSION_TTL_MS, new Date().toISOString());
-  db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(new Date().toISOString(), userId);
+    'INSERT INTO sessions (id, user_id, auth_method, expires_at, created_at, impersonated_by_user_id) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(sessionId, userId, authMethod, now + SESSION_TTL_MS, new Date().toISOString(), impersonatedByUserId);
+  if (!impersonatedByUserId) {
+    db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(new Date().toISOString(), userId);
+  }
   return sessionId;
 }
 
@@ -266,12 +272,14 @@ export function resolveSessionUser(req: Request): AuthUser | null {
 
   const row = db
     .prepare(
-      `SELECT s.id AS session_id, s.auth_method, s.expires_at,
+      `SELECT s.id AS session_id, s.auth_method, s.expires_at, s.impersonated_by_user_id,
               u.id, u.email, u.display_name, u.role_id, u.employee_id, u.status,
-              r.name AS role_name, r.permissions_json
+              r.name AS role_name, r.permissions_json,
+              imp.id AS imp_id, imp.email AS imp_email, imp.display_name AS imp_display_name, imp.status AS imp_status
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        JOIN roles r ON r.id = u.role_id
+       LEFT JOIN users imp ON imp.id = s.impersonated_by_user_id
        WHERE s.id = ?`,
     )
     .get(token) as
@@ -279,6 +287,7 @@ export function resolveSessionUser(req: Request): AuthUser | null {
         session_id: string;
         auth_method: 'local' | 'okta' | 'onboarding' | 'applicant';
         expires_at: number;
+        impersonated_by_user_id: string | null;
         id: string;
         email: string;
         display_name: string;
@@ -287,11 +296,19 @@ export function resolveSessionUser(req: Request): AuthUser | null {
         status: string;
         role_name: string;
         permissions_json: string;
+        imp_id: string | null;
+        imp_email: string | null;
+        imp_display_name: string | null;
+        imp_status: string | null;
       }
     | undefined;
 
   if (!row) return null;
   if (row.expires_at <= Date.now() || row.status !== 'active') {
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
+    return null;
+  }
+  if (row.impersonated_by_user_id && (!row.imp_id || row.imp_status !== 'active')) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
     return null;
   }
@@ -313,6 +330,13 @@ export function resolveSessionUser(req: Request): AuthUser | null {
     employee_id: row.employee_id,
     status: row.status,
     auth_method: row.auth_method,
+    impersonated_by: row.imp_id
+      ? {
+          id: row.imp_id,
+          email: row.imp_email || '',
+          display_name: row.imp_display_name || '',
+        }
+      : null,
   };
 }
 
@@ -937,6 +961,125 @@ export function registerAuthRoutes(app: import('express').Express): void {
       ipAddress: req.ip,
     });
     res.json({ ok: true });
+  });
+
+  app.post('/api/auth/impersonate', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const actor = req.authUser!;
+    if (actor.impersonated_by) {
+      res.status(400).json({ error: 'Return to your administrator session before impersonating another user' });
+      return;
+    }
+    const { userId } = (req.body || {}) as { userId?: string };
+    const cleanTargetId = (userId || '').trim();
+    if (!cleanTargetId) {
+      res.status(400).json({ error: 'Target userId is required' });
+      return;
+    }
+    if (cleanTargetId === actor.id) {
+      res.status(400).json({ error: 'You are already signed in as this user' });
+      return;
+    }
+
+    const target = db
+      .prepare(
+        `SELECT u.id, u.email, u.display_name, u.role_id, u.status, r.name AS role_name
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         WHERE u.id = ?`,
+      )
+      .get(cleanTargetId) as
+      | { id: string; email: string; display_name: string; role_id: string; status: string; role_name: string }
+      | undefined;
+
+    if (!target) {
+      res.status(404).json({ error: 'Target user account not found' });
+      return;
+    }
+    if (target.status !== 'active') {
+      res.status(400).json({ error: 'Cannot impersonate an inactive user account' });
+      return;
+    }
+    if (target.role_id === 'super_admin' && actor.role_id !== 'super_admin') {
+      res.status(403).json({ error: 'Only a Super Admin can impersonate another Super Admin' });
+      return;
+    }
+
+    const authMethod =
+      target.role_id === 'candidate' ? 'onboarding' : target.role_id === 'external_applicant' ? 'applicant' : 'local';
+    const sessionId = createSessionForUser(target.id, authMethod, actor.id);
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
+
+    writeAuditLog({
+      actorUserId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role_name,
+      action: 'IMPERSONATION_STARTED',
+      resourceType: 'user',
+      resourceId: target.id,
+      ipAddress: req.ip,
+      details: {
+        target_email: target.email,
+        target_display_name: target.display_name,
+        target_role: target.role_name,
+      },
+    });
+
+    const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
+    const user = resolveSessionUser(fakeReq);
+    res.json({ token: sessionId, user });
+  });
+
+  app.post('/api/auth/stop-impersonation', requireAuth, (req: AuthenticatedRequest, res) => {
+    const current = req.authUser!;
+    if (!current.impersonated_by) {
+      res.status(400).json({ error: 'No active impersonation session' });
+      return;
+    }
+    const actor = db
+      .prepare(
+        `SELECT u.id, u.email, u.display_name, u.role_id, u.status, r.name AS role_name
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         WHERE u.id = ?`,
+      )
+      .get(current.impersonated_by.id) as
+      | { id: string; email: string; display_name: string; role_id: string; status: string; role_name: string }
+      | undefined;
+
+    if (!actor || actor.status !== 'active') {
+      res.status(403).json({ error: 'Original administrator account is no longer active' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const oldToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : (req.cookies?.[SESSION_COOKIE_NAME] as string | undefined);
+    if (oldToken) {
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(oldToken);
+    }
+
+    const sessionId = createSessionForUser(actor.id, 'local', null);
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
+
+    writeAuditLog({
+      actorUserId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role_name,
+      action: 'IMPERSONATION_ENDED',
+      resourceType: 'user',
+      resourceId: current.id,
+      ipAddress: req.ip,
+      details: {
+        impersonated_email: current.email,
+        impersonated_role: current.role_name,
+      },
+    });
+
+    const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
+    const user = resolveSessionUser(fakeReq);
+    res.json({ token: sessionId, user });
   });
 
   app.post('/api/auth/logout', (req, res) => {

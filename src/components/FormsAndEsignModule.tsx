@@ -45,6 +45,11 @@ export function FormsAndEsignModule({ user, lookups }: FormsAndEsignModuleProps)
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setMessage(null);
+    setError(null);
+  }, [subTab]);
+
   // Signing & viewing modals
   const [signingReq, setSigningReq] = useState<EsignRequestRecord | null>(null);
   const [certReq, setCertReq] = useState<EsignRequestRecord | null>(null);
@@ -272,8 +277,22 @@ export function FormsAndEsignModule({ user, lookups }: FormsAndEsignModuleProps)
         )}
       </div>
 
-      {message && <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-emerald-900">{message}</div>}
-      {error && <div className="bg-red-50 border border-red-300 px-4 py-2 text-red-900">{error}</div>}
+      {message && (
+        <div className="bg-emerald-50 border border-emerald-300 px-4 py-2 text-emerald-900 flex items-center justify-between gap-2">
+          <span>{message}</span>
+          <button type="button" onClick={() => setMessage(null)} className="text-emerald-700 hover:text-emerald-900" aria-label="Dismiss message">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="bg-red-50 border border-red-300 px-4 py-2 text-red-900 flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)} className="text-red-700 hover:text-red-900" aria-label="Dismiss error">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {subTab === 'esign' && (
         <div className="space-y-4">
