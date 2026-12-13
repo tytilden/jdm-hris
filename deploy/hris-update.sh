@@ -57,7 +57,7 @@ TMP_STAGE="$(mktemp -d)"
 trap 'rm -rf "${TMP_STAGE}"' EXIT
 
 if [[ -f "${DATA_DIR}/jdm-hris.db" ]]; then
-  sqlite3 "${DATA_DIR}/jdm-hris.db" ".backup '${TMP_STAGE}/jdm-hris.db'"
+  cp -a "${DATA_DIR}/jdm-hris.db" "${TMP_STAGE}/jdm-hris.db"
 fi
 if [[ -d "${DATA_DIR}/vault" ]]; then
   cp -a "${DATA_DIR}/vault" "${TMP_STAGE}/vault"
