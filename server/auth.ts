@@ -35,16 +35,23 @@ export function getRedirectUri(callbackPath = '/auth/callback'): string {
 export function isAllowedRequestOrigin(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser / same-origin fetch without Origin
-  const expected = new URL(getAppUrl()).origin;
-  if (origin === expected) return true;
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  if (typeof host === 'string') {
-    try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) return true;
-    } catch {
-      return false;
-    }
+  try {
+    const expected = new URL(getAppUrl()).origin;
+    if (origin === expected) return true;
+  } catch {
+    // ignore malformed APP_URL and fall back to host header matching
+  }
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const rawHosts = [
+    ...(typeof forwardedHost === 'string' ? forwardedHost.split(',').map((h) => h.trim()) : []),
+    ...(typeof req.headers.host === 'string' ? [req.headers.host.trim()] : []),
+  ].filter(Boolean);
+
+  try {
+    const originHost = new URL(origin).host;
+    if (rawHosts.includes(originHost)) return true;
+  } catch {
+    return false;
   }
   return false;
 }
@@ -203,19 +210,38 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
 </html>`;
 }
 
-export const SESSION_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/',
-};
+export function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfProto = req.headers['x-forwarded-proto'];
+  if (typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.startsWith('https://')) {
+    return true;
+  }
+  return false;
+}
 
-export const STATE_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/auth/callback',
-};
+export function getSessionCookieOptions(req: Request) {
+  const secure = isSecureRequest(req);
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
+    path: '/',
+  };
+}
+
+export function getStateCookieOptions(req: Request) {
+  const secure = isSecureRequest(req);
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
+    path: '/auth/callback',
+  };
+}
 
 export function createSessionForUser(userId: string, authMethod: 'local' | 'okta' | 'onboarding' | 'applicant'): string {
   const sessionId = crypto.randomBytes(32).toString('hex');
@@ -409,7 +435,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     }
 
     const sessionId = createSessionForUser(result.userId, 'local');
-    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
     const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
     const user = resolveSessionUser(fakeReq);
     res.status(201).json({ token: sessionId, user });
@@ -456,7 +482,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     const authMethod =
       row.role_id === 'candidate' ? 'onboarding' : row.role_id === 'external_applicant' ? 'applicant' : 'local';
     const sessionId = createSessionForUser(row.id, authMethod);
-    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
 
     const roleRow = db.prepare('SELECT name FROM roles WHERE id = ?').get(row.role_id) as { name: string } | undefined;
     writeAuditLog({
@@ -564,7 +590,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     }
 
     const sessionId = createSessionForUser(userId, 'applicant');
-    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
     const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
     const user = resolveSessionUser(fakeReq);
     res.status(201).json({ verificationRequired: false, token: sessionId, user });
@@ -630,7 +656,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     });
 
     const sessionId = createSessionForUser(row.id, 'applicant');
-    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
     const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
     const user = resolveSessionUser(fakeReq);
     res.json({ ok: true, token: sessionId, user });
@@ -877,7 +903,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
 
     const authMethod = result.roleId === 'candidate' ? 'onboarding' : 'local';
     const sessionId = createSessionForUser(result.userId, authMethod);
-    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+    res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
     const fakeReq = { ...req, headers: { ...req.headers, authorization: `Bearer ${sessionId}` } } as Request;
     const user = resolveSessionUser(fakeReq);
     res.status(200).json({ token: sessionId, user });
@@ -926,7 +952,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     if (token) {
       db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
     }
-    res.clearCookie(SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS);
+    res.clearCookie(SESSION_COOKIE_NAME, getSessionCookieOptions(req));
     res.json({ ok: true });
   });
 
@@ -953,7 +979,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     const { state, nonce, codeChallenge } = createOAuthState();
 
     res.cookie(STATE_COOKIE_NAME, nonce, {
-      ...STATE_COOKIE_OPTIONS,
+      ...getStateCookieOptions(req),
       maxAge: STATE_TTL_MS,
     });
 
@@ -977,7 +1003,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
     const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
     const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
 
-    res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
+    res.clearCookie(STATE_COOKIE_NAME, getStateCookieOptions(req));
 
     const stateCheck = consumeOAuthState(state, stateNonce);
     if (error || !code || !stateCheck.valid || !stateCheck.codeVerifier) {
@@ -1081,7 +1107,7 @@ export function registerAuthRoutes(app: import('express').Express): void {
       }
 
       const sessionId = createSessionForUser(userRow.id, 'okta');
-      res.cookie(SESSION_COOKIE_NAME, sessionId, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_TTL_MS });
+      res.cookie(SESSION_COOKIE_NAME, sessionId, { ...getSessionCookieOptions(req), maxAge: SESSION_TTL_MS });
 
       writeAuditLog({
         actorUserId: userRow.id,

@@ -12,7 +12,18 @@ import { registerApiRoutes } from './server/routes.ts';
 import { registerScimRoutes } from './server/scim.ts';
 
 const app = express();
-app.set('trust proxy', 1);
+const trustProxyEnv = process.env['TRUST_PROXY']?.trim();
+const trustProxySetting: boolean | number | string =
+  trustProxyEnv === undefined || trustProxyEnv === ''
+    ? 1
+    : trustProxyEnv === 'true'
+      ? true
+      : trustProxyEnv === 'false'
+        ? false
+        : /^\d+$/.test(trustProxyEnv)
+          ? Number(trustProxyEnv)
+          : trustProxyEnv;
+app.set('trust proxy', trustProxySetting);
 app.use(express.json({ limit: '15mb' }));
 app.use(cookieParser());
 

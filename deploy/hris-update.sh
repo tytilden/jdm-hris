@@ -15,12 +15,29 @@ fi
 APP_NAME="jdm-hris"
 APP_USER="jdmhris"
 APP_DIR="/opt/jdm-hris"
+ENV_FILE="/etc/jdm-hris/.env"
 BRANCH="${1:-main}"
+
+PORT="3000"
+if [[ -f "${ENV_FILE}" ]]; then
+  ENV_PORT="$(grep -E '^PORT=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'\''')"
+  if [[ -n "${ENV_PORT}" ]]; then
+    PORT="${ENV_PORT}"
+  fi
+fi
 
 if [[ ! -d "${APP_DIR}/.git" ]]; then
   echo "Error: ${APP_DIR} is not a git repository." >&2
   exit 1
 fi
+
+install_deps() {
+  if [[ -f "${APP_DIR}/package-lock.json" ]]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-package-lock --no-audit --no-fund
+  fi
+}
 
 echo "==> [1/5] Creating pre-update encrypted backup..."
 /usr/local/bin/jdm-hris-backup
@@ -32,7 +49,7 @@ rollback() {
   echo "!! Update verification failed. Rolling back to ${PREV_COMMIT}..." >&2
   git -C "${APP_DIR}" reset --hard "${PREV_COMMIT}"
   cd "${APP_DIR}"
-  npm ci
+  install_deps
   npm run build
   chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
   systemctl restart "${APP_NAME}"
@@ -52,16 +69,20 @@ fi
 
 echo "==> [3/5] Installing dependencies and building production assets..."
 cd "${APP_DIR}"
-npm ci || rollback
+install_deps || rollback
 npm run build || rollback
 chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
+
+if [[ -f "${APP_DIR}/deploy/hris-update.sh" ]]; then
+  install -m 750 "${APP_DIR}/deploy/hris-update.sh" /usr/local/bin/jdm-hris-update
+fi
 
 echo "==> [4/5] Restarting ${APP_NAME}.service..."
 systemctl restart "${APP_NAME}"
 sleep 3
 
 echo "==> [5/5] Verifying application health endpoint..."
-if curl -fsS http://127.0.0.1:3000/api/health >/dev/null; then
+if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null; then
   echo "Update succeeded: ${PREV_COMMIT:0:8} -> ${NEW_COMMIT:0:8}"
 else
   rollback

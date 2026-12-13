@@ -2,9 +2,12 @@
 set -euo pipefail
 
 # ==============================================================================
-# JDM HRIS — Single-Script Azure Ubuntu VM Installer (22.04 / 24.04 LTS)
-# Installs Node.js 22 LTS, SQLite3, build tools, Nginx, Certbot SSL,
-# systemd service, automated encrypted daily backups, and jdm-hris-update CLI.
+# JDM HRIS — Ubuntu VM Installer (22.04 / 24.04 LTS)
+# Supports both:
+#   - External reverse proxy mode (centralized Caddy / Traefik / HAProxy)
+#   - Built-in local Nginx + Let's Encrypt Certbot SSL mode
+# Installs Node.js 22 LTS, SQLite3, build tools, systemd service,
+# automated encrypted daily backups, and jdm-hris-update CLI.
 # ==============================================================================
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -23,36 +26,116 @@ DOMAIN="${DOMAIN:-}"
 SSL_EMAIL="${SSL_EMAIL:-}"
 REPO_URL="${REPO_URL:-}"
 BRANCH="${BRANCH:-main}"
+PROXY_MODE="${PROXY_MODE:-}"
+PORT="${PORT:-3000}"
+ALLOW_FROM="${ALLOW_FROM:-}"
+TRUST_PROXY="${TRUST_PROXY:-1}"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo bash deploy-ubuntu.sh [options]
+
+Options:
+  --proxy <external|nginx>   Reverse proxy mode:
+                             'external' (or 'caddy') skips Nginx/Certbot and exposes the app port
+                             for a centralized network-level Caddy/Traefik/HAProxy server.
+                             'nginx' installs and configures local Nginx + Let's Encrypt Certbot.
+  --no-nginx                 Alias for --proxy external
+  --domain <fqdn>            Public domain name (e.g. hris.company.org)
+  --email <email>            Admin email for Let's Encrypt (only used with --proxy nginx)
+  --repo <git-url>           GitHub repository URL (omit to copy current directory)
+  --branch <branch>          Git branch to deploy (default: main)
+  --port <port>              App listen port (default: 3000)
+  --allow-from <ip/cidr>     Optional UFW source IP/CIDR allowed to reach app port in external proxy mode
+  --trust-proxy <value>      Express trust proxy setting (default: 1; use 2 for Cloudflare + Caddy)
+  -h, --help                 Show this help message
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --proxy) PROXY_MODE="$2"; shift 2 ;;
+    --no-nginx) PROXY_MODE="external"; shift ;;
     --domain) DOMAIN="$2"; shift 2 ;;
     --email) SSL_EMAIL="$2"; shift 2 ;;
     --repo) REPO_URL="$2"; shift 2 ;;
     --branch) BRANCH="$2"; shift 2 ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --allow-from) ALLOW_FROM="$2"; shift 2 ;;
+    --trust-proxy) TRUST_PROXY="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+# Normalize proxy aliases
+case "${PROXY_MODE}" in
+  caddy|none|external) PROXY_MODE="external" ;;
+  nginx) PROXY_MODE="nginx" ;;
+  "")
+    echo "Select reverse proxy setup:"
+    echo "  1) External reverse proxy (centralized Caddy / Traefik / HAProxy) [no local Nginx/Certbot]"
+    echo "  2) Local Nginx + Let's Encrypt Certbot SSL on this VM"
+    read -r -p "Choose [1/2] (default: 1): " PROXY_CHOICE
+    if [[ "${PROXY_CHOICE:-1}" == "2" ]]; then
+      PROXY_MODE="nginx"
+    else
+      PROXY_MODE="external"
+    fi
+    ;;
+  *)
+    echo "Error: Invalid --proxy value '${PROXY_MODE}'. Use 'external' (or 'caddy') or 'nginx'." >&2
+    exit 1
+    ;;
+esac
 
 if [[ -z "${DOMAIN}" ]]; then
   read -r -p "Enter your public domain name (e.g. hris.company.org): " DOMAIN
 fi
-if [[ -z "${SSL_EMAIL}" ]]; then
+DOMAIN="${DOMAIN#https://}"
+DOMAIN="${DOMAIN#http://}"
+DOMAIN="${DOMAIN%%/*}"
+
+if [[ "${PROXY_MODE}" == "nginx" && -z "${SSL_EMAIL}" ]]; then
   read -r -p "Enter admin email for Let's Encrypt SSL certificates: " SSL_EMAIL
 fi
+
+if [[ "${PROXY_MODE}" == "external" && -z "${ALLOW_FROM}" ]]; then
+  read -r -p "Optional: Enter your Caddy server IP/CIDR for UFW firewall restriction (leave blank to allow port ${PORT} on LAN): " ALLOW_FROM
+fi
+
 if [[ -z "${REPO_URL}" ]]; then
   read -r -p "Enter GitHub repository URL (leave blank to copy current directory): " REPO_URL
 fi
 
-echo "==> [1/8] Installing Ubuntu system dependencies, SQLite3, Nginx, and Certbot..."
+echo "==> [1/8] Installing Ubuntu system dependencies and SQLite3 (proxy mode: ${PROXY_MODE})..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl git build-essential python3 sqlite3 libsqlite3-dev nginx certbot python3-certbot-nginx ufw openssl ca-certificates
 
-if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 22 ]]; then
-  echo "==> Installing Node.js 22 LTS..."
+BASE_PACKAGES=(curl git build-essential python3 sqlite3 libsqlite3-dev ufw openssl ca-certificates)
+if [[ "${PROXY_MODE}" == "nginx" ]]; then
+  BASE_PACKAGES+=(nginx certbot python3-certbot-nginx)
+fi
+apt-get install -y "${BASE_PACKAGES[@]}"
+
+NEED_NODE_INSTALL=false
+if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+  NEED_NODE_INSTALL=true
+else
+  NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
+  if [[ "${NODE_MAJOR}" -lt 22 ]]; then
+    NEED_NODE_INSTALL=true
+  fi
+fi
+
+if [[ "${NEED_NODE_INSTALL}" == "true" ]]; then
+  echo "==> Installing Node.js 22 LTS from NodeSource..."
+  echo "    Note: If Ubuntu's older distro nodejs/npm packages were installed, apt will remove"
+  echo "    those legacy node-* packages while replacing them with NodeSource Node.js 22 LTS. This is normal."
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y nodejs
+else
+  echo "==> Using existing Node.js $(node -v) and npm $(npm -v)."
 fi
 
 echo "==> [2/8] Creating system user and secured directories..."
@@ -76,7 +159,14 @@ if [[ -n "${REPO_URL}" ]]; then
   fi
 else
   SCRIPT_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  cp -a "${SCRIPT_SRC_DIR}/." "${APP_DIR}/"
+  if [[ "${SCRIPT_SRC_DIR}" != "${APP_DIR}" ]]; then
+    tar -C "${SCRIPT_SRC_DIR}" \
+      --exclude='./node_modules' \
+      --exclude='./dist' \
+      --exclude='./data' \
+      --exclude='./.env' \
+      -cf - . | tar -C "${APP_DIR}" -xf -
+  fi
 fi
 
 echo "==> [4/8] Generating cryptographic secrets and environment config..."
@@ -85,8 +175,9 @@ if [[ ! -f "${ENV_DIR}/.env" ]]; then
   SESS_KEY="$(openssl rand -hex 32)"
   cat > "${ENV_DIR}/.env" <<EOF
 NODE_ENV=production
-PORT=3000
+PORT=${PORT}
 APP_URL=https://${DOMAIN}
+TRUST_PROXY=${TRUST_PROXY}
 HRIS_DATA_DIR=${DATA_DIR}
 HRIS_ENCRYPTION_KEY=${ENC_KEY}
 SESSION_SECRET=${SESS_KEY}
@@ -94,6 +185,11 @@ OKTA_ISSUER=
 OKTA_CLIENT_ID=
 OKTA_CLIENT_SECRET=
 EOF
+else
+  echo "    Existing ${ENV_DIR}/.env preserved."
+  if ! grep -q '^TRUST_PROXY=' "${ENV_DIR}/.env"; then
+    echo "TRUST_PROXY=${TRUST_PROXY}" >> "${ENV_DIR}/.env"
+  fi
 fi
 chown root:"${APP_USER}" "${ENV_DIR}/.env"
 chmod 640 "${ENV_DIR}/.env"
@@ -105,11 +201,22 @@ fi
 
 echo "==> [5/8] Installing npm dependencies and building frontend..."
 cd "${APP_DIR}"
-npm ci
+if [[ -f "${APP_DIR}/package-lock.json" ]]; then
+  npm ci --no-audit --no-fund
+else
+  npm install --no-package-lock --no-audit --no-fund
+fi
 npm run build
 chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
 
 echo "==> [6/8] Configuring systemd service..."
+NODE_BIN="$(command -v node)"
+if "${NODE_BIN}" -e 'const x: number = 1; if (x !== 1) process.exit(1);' >/dev/null 2>&1; then
+  EXEC_START="${NODE_BIN} server.ts"
+else
+  EXEC_START="${NODE_BIN} --experimental-strip-types server.ts"
+fi
+
 cat > "/etc/systemd/system/${APP_NAME}.service" <<EOF
 [Unit]
 Description=JDM HRIS Enterprise Application
@@ -121,9 +228,10 @@ User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${APP_DIR}
 EnvironmentFile=${ENV_DIR}/.env
-ExecStart=/usr/bin/node server.ts
+ExecStart=${EXEC_START}
 Restart=always
 RestartSec=5
+LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -137,8 +245,22 @@ systemctl daemon-reload
 systemctl enable "${APP_NAME}"
 systemctl restart "${APP_NAME}"
 
-echo "==> [7/8] Configuring Nginx reverse proxy, firewall, and Let's Encrypt SSL..."
-cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
+sleep 2
+if ! curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+  echo "Warning: Health check did not respond immediately; retrying..."
+  sleep 3
+fi
+if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+  echo "    Application health check passed on http://127.0.0.1:${PORT}/api/health"
+else
+  echo "Error: ${APP_NAME}.service failed health check. Recent logs:" >&2
+  journalctl -u "${APP_NAME}" -n 40 --no-pager >&2 || true
+  exit 1
+fi
+
+if [[ "${PROXY_MODE}" == "nginx" ]]; then
+  echo "==> [7/8] Configuring local Nginx reverse proxy, firewall, and Let's Encrypt SSL..."
+  cat > "/etc/nginx/sites-available/${APP_NAME}" <<EOF
 server {
     listen 80;
     server_name ${DOMAIN};
@@ -146,7 +268,7 @@ server {
     client_max_body_size 20M;
 
     location / {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:${PORT};
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
@@ -158,18 +280,30 @@ server {
 }
 EOF
 
-ln -sf "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
-rm -f /etc/nginx/sites-enabled/default
-nginx -t
-systemctl reload nginx
+  ln -sf "/etc/nginx/sites-available/${APP_NAME}" "/etc/nginx/sites-enabled/${APP_NAME}"
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t
+  systemctl reload nginx
 
-ufw allow OpenSSH >/dev/null 2>&1 || true
-ufw allow 'Nginx Full' >/dev/null 2>&1 || true
-ufw --force enable >/dev/null 2>&1 || true
+  ufw allow OpenSSH >/dev/null 2>&1 || true
+  ufw allow 'Nginx Full' >/dev/null 2>&1 || true
+  ufw --force enable >/dev/null 2>&1 || true
 
-certbot --nginx --non-interactive --agree-tos -m "${SSL_EMAIL}" -d "${DOMAIN}" --redirect || {
-  echo "Warning: Certbot SSL provisioning failed. Verify DNS A-record points to this Azure VM and re-run: certbot --nginx -d ${DOMAIN}" >&2
-}
+  certbot --nginx --non-interactive --agree-tos -m "${SSL_EMAIL}" -d "${DOMAIN}" --redirect || {
+    echo "Warning: Certbot SSL provisioning failed. Verify DNS A-record points to this VM and re-run: certbot --nginx -d ${DOMAIN}" >&2
+  }
+else
+  echo "==> [7/8] Skipping local Nginx/Certbot (external reverse proxy mode) and configuring UFW..."
+  ufw allow OpenSSH >/dev/null 2>&1 || true
+  if [[ -n "${ALLOW_FROM}" ]]; then
+    ufw allow from "${ALLOW_FROM}" to any port "${PORT}" proto tcp >/dev/null 2>&1 || true
+    echo "    UFW allowed port ${PORT}/tcp from ${ALLOW_FROM}"
+  else
+    ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+    echo "    UFW allowed port ${PORT}/tcp"
+  fi
+  ufw --force enable >/dev/null 2>&1 || true
+fi
 
 echo "==> [8/8] Installing automated daily encrypted backup & jdm-hris-update CLI..."
 cat > /usr/local/bin/jdm-hris-backup <<'EOF'
@@ -210,9 +344,24 @@ chmod 644 /etc/cron.d/jdm-hris-backup
 
 install -m 750 "${APP_DIR}/deploy/hris-update.sh" /usr/local/bin/jdm-hris-update
 
+VM_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+VM_IP="${VM_IP:-<VM_LAN_IP>}"
+
 echo ""
 echo "JDM HRIS deployment complete."
-echo " - URL: https://${DOMAIN}"
-echo " - Service: systemctl status ${APP_NAME}"
+echo " - Public URL:    https://${DOMAIN}"
+echo " - Local backend: http://${VM_IP}:${PORT}"
+echo " - Service:       systemctl status ${APP_NAME}"
+echo " - Logs:          journalctl -u ${APP_NAME} -f"
 echo " - Manual backup: /usr/local/bin/jdm-hris-backup"
-echo " - Update from GitHub: /usr/local/bin/jdm-hris-update"
+echo " - Update CLI:    /usr/local/bin/jdm-hris-update"
+
+if [[ "${PROXY_MODE}" == "external" ]]; then
+  echo ""
+  echo "Add this site block to your centralized Caddyfile:"
+  echo "--------------------------------------------------"
+  echo "${DOMAIN} {"
+  echo "    reverse_proxy ${VM_IP}:${PORT}"
+  echo "}"
+  echo "--------------------------------------------------"
+fi
