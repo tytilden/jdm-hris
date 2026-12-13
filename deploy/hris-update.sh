@@ -39,6 +39,36 @@ install_deps() {
   fi
 }
 
+cat > /usr/local/bin/jdm-hris-backup <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_DIR="/var/lib/jdm-hris/data"
+BACKUP_DIR="/var/backups/jdm-hris"
+ENV_DIR="/etc/jdm-hris"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+TMP_STAGE="$(mktemp -d)"
+trap 'rm -rf "${TMP_STAGE}"' EXIT
+
+if [[ -f "${DATA_DIR}/jdm-hris.db" ]]; then
+  sqlite3 "${DATA_DIR}/jdm-hris.db" ".backup '${TMP_STAGE}/jdm-hris.db'"
+fi
+if [[ -d "${DATA_DIR}/vault" ]]; then
+  cp -a "${DATA_DIR}/vault" "${TMP_STAGE}/vault"
+fi
+cp -a "${ENV_DIR}/.env" "${TMP_STAGE}/env.bak"
+
+TAR_FILE="${TMP_STAGE}/jdm-hris-${STAMP}.tar.gz"
+ENC_FILE="${BACKUP_DIR}/jdm-hris-${STAMP}.tar.gz.enc"
+tar --warning=no-file-changed -czf "${TAR_FILE}" -C "${TMP_STAGE}" .
+openssl enc -aes-256-cbc -salt -pbkdf2 -pass "file:${ENV_DIR}/backup.key" -in "${TAR_FILE}" -out "${ENC_FILE}"
+chmod 600 "${ENC_FILE}"
+
+find "${BACKUP_DIR}" -type f -name 'jdm-hris-*.tar.gz.enc' -mtime +30 -delete
+echo "Backup created: ${ENC_FILE}"
+EOF
+chmod 750 /usr/local/bin/jdm-hris-backup
+
 echo "==> [1/5] Creating pre-update encrypted backup..."
 /usr/local/bin/jdm-hris-backup
 
