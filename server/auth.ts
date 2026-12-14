@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { decryptField, hashPassword, sha256Hex, verifyPassword } from './crypto.ts';
-import { db, generateNextEmployeeNumber, getSetting, writeAuditLog } from './db.ts';
+import { db, generateNextEmployeeNumber, getEffectiveBrandingConfig, getSetting, writeAuditLog } from './db.ts';
 import { getEffectiveSmtpConfig, sendApplicantVerificationEmail } from './mailer.ts';
 import type { ApplicantPortalConfig, AuthUser, OktaConfigStored, Permission, WorkflowStep } from './types.ts';
 
@@ -190,9 +190,10 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
     ? 'Okta authentication successful. This window will close automatically.'
     : 'Authentication failed. You can close this window and try again.';
 
+  const brand = getEffectiveBrandingConfig();
   return `<!doctype html>
 <html>
-  <head><meta charset="utf-8" /><title>JDM HRIS — Okta SSO</title></head>
+  <head><meta charset="utf-8" /><title>${brand.portalName.replace(/[<>&"]/g, '')} — Okta SSO</title></head>
   <body style="font-family: sans-serif; padding: 24px; color: #111827;">
     <script>
       (function () {
@@ -380,11 +381,13 @@ export function registerAuthRoutes(app: import('express').Express): void {
     const okta = getEffectiveOktaConfig();
     const smtp = getEffectiveSmtpConfig();
     const applicantPortal = getApplicantPortalConfig();
+    const branding = getEffectiveBrandingConfig();
     const user = resolveSessionUser(req);
     res.json({
       needsClaim: userCount === 0,
       authenticated: Boolean(user),
       user,
+      branding,
       okta: {
         configured: Boolean(okta.issuer && okta.clientId),
         enabled: okta.enabled && Boolean(okta.issuer && okta.clientId),

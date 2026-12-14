@@ -6,6 +6,7 @@ import {
   Copy,
   KeyRound,
   Mail,
+  Palette,
   Pencil,
   Plus,
   RefreshCw,
@@ -16,15 +17,21 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { applyBrandingTheme, DEFAULT_BRANDING_CONFIG, resolveBranding } from '../lib/branding.ts';
 import { useEscapeKey } from '../lib/useEscapeKey.ts';
 import type {
   AccountInviteRecord,
   AuditLogRow,
   AuthUser,
+  BenefitCategory,
+  BenefitPlanRecord,
+  BrandingConfig,
   CustomFormRecord,
   CustomFormType,
   EmployeeRecord,
   FormFieldDef,
+  LeaveCategory,
+  LeavePolicyRecord,
   LookupsData,
   Permission,
   SmtpConfigSummary,
@@ -63,6 +70,7 @@ interface AdminConfigResponse {
   applicantPortal?: {
     requireEmailVerification: boolean;
   };
+  branding?: BrandingConfig;
   scimMappings: Array<{
     scimPath: string;
     hrisField: string;
@@ -119,21 +127,89 @@ const ALL_PERMISSIONS: Permission[] = [
   'self:write',
 ];
 
+type AdminSubTab =
+  | 'org'
+  | 'branding'
+  | 'leave_benefits'
+  | 'positions'
+  | 'processes'
+  | 'form_builder'
+  | 'fields'
+  | 'okta'
+  | 'rbac'
+  | 'audit';
+
+const VALID_ADMIN_SUB_TABS: AdminSubTab[] = [
+  'org',
+  'branding',
+  'leave_benefits',
+  'positions',
+  'processes',
+  'form_builder',
+  'fields',
+  'okta',
+  'rbac',
+  'audit',
+];
+
 interface AdminModuleProps {
   user: AuthUser;
   lookups: LookupsData | null;
+  routeSubTab?: string | null;
+  onChangeSubTab?: (sub: string) => void;
   onLookupsChanged: () => void;
   onImpersonateUser?: (userId: string) => Promise<void> | void;
 }
 
-export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser }: AdminModuleProps) {
-  const [subTab, setSubTab] = useState<
-    'org' | 'positions' | 'processes' | 'form_builder' | 'fields' | 'okta' | 'rbac' | 'audit'
-  >('org');
+export function AdminModule({
+  user,
+  lookups,
+  routeSubTab,
+  onChangeSubTab,
+  onLookupsChanged,
+  onImpersonateUser,
+}: AdminModuleProps) {
+  const [subTab, setSubTab] = useState<AdminSubTab>(() =>
+    routeSubTab && VALID_ADMIN_SUB_TABS.includes(routeSubTab as AdminSubTab)
+      ? (routeSubTab as AdminSubTab)
+      : 'org',
+  );
   const [config, setConfig] = useState<AdminConfigResponse | null>(null);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
   const [audits, setAudits] = useState<AuditLogRow[]>([]);
   const [auditQuery, setAuditQuery] = useState('');
+
+  // Branding & extensibility state
+  const [brandingForm, setBrandingForm] = useState<BrandingConfig>(() =>
+    resolveBranding(lookups?.branding),
+  );
+  const [savingBranding, setSavingBranding] = useState(false);
+
+  // Leave policies & benefit plans CRUD state
+  const [leavePolicies, setLeavePolicies] = useState<LeavePolicyRecord[]>([]);
+  const [editingLpId, setEditingLpId] = useState<string | null>(null);
+  const [lpCode, setLpCode] = useState('');
+  const [lpName, setLpName] = useState('');
+  const [lpCategory, setLpCategory] = useState<LeaveCategory>('pto');
+  const [lpAccrualHours, setLpAccrualHours] = useState('4.62');
+  const [lpAnnualMax, setLpAnnualMax] = useState('160');
+  const [lpMaxCarryover, setLpMaxCarryover] = useState('80');
+  const [lpIsPaid, setLpIsPaid] = useState(true);
+  const [lpRequiresApproval, setLpRequiresApproval] = useState(true);
+  const [lpActive, setLpActive] = useState(true);
+  const [lpDesc, setLpDesc] = useState('');
+
+  const [benefitPlans, setBenefitPlans] = useState<BenefitPlanRecord[]>([]);
+  const [editingBpId, setEditingBpId] = useState<string | null>(null);
+  const [bpCode, setBpCode] = useState('');
+  const [bpName, setBpName] = useState('');
+  const [bpCategory, setBpCategory] = useState<BenefitCategory>('medical');
+  const [bpCarrier, setBpCarrier] = useState('');
+  const [bpDesc, setBpDesc] = useState('');
+  const [bpEeCost, setBpEeCost] = useState('0');
+  const [bpErCost, setBpErCost] = useState('0');
+  const [bpIsPreTax, setBpIsPreTax] = useState(true);
+  const [bpActive, setBpActive] = useState(true);
 
   // Form states
   const [empIdForm, setEmpIdForm] = useState({ prefix: 'JDM', includeYear: true, separator: '-', padding: 5, nextSeq: 1 });
@@ -350,6 +426,9 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
         if (cfg.applicantPortal) {
           setRequireApplicantEmailVerify(Boolean(cfg.applicantPortal.requireEmailVerification));
         }
+        if (cfg.branding) {
+          setBrandingForm(resolveBranding(cfg.branding));
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load admin configuration');
       }
@@ -404,8 +483,36 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
     }
   }, [canAudit, auditQuery]);
 
+  const loadLeaveAndBenefitsAdmin = useCallback(async () => {
+    if (!canConfig) return;
+    try {
+      const [policies, plans] = await Promise.all([
+        apiFetch<LeavePolicyRecord[]>('/api/leave/policies?all=1'),
+        apiFetch<BenefitPlanRecord[]>('/api/benefits/plans?all=1'),
+      ]);
+      setLeavePolicies(policies);
+      setBenefitPlans(plans);
+    } catch {
+      // ignore
+    }
+  }, [canConfig]);
+
+  const switchSubTab = useCallback(
+    (next: AdminSubTab) => {
+      setSubTab(next);
+      onChangeSubTab?.(next);
+    },
+    [onChangeSubTab],
+  );
+
   useEffect(() => {
-    if (!canConfig) {
+    if (routeSubTab && VALID_ADMIN_SUB_TABS.includes(routeSubTab as AdminSubTab)) {
+      setSubTab(routeSubTab as AdminSubTab);
+    }
+  }, [routeSubTab]);
+
+  useEffect(() => {
+    if (!canConfig && !routeSubTab) {
       if (canManageForms) setSubTab('form_builder');
       else if (canIntegrations) setSubTab('okta');
       else if (canAudit) setSubTab('audit');
@@ -414,7 +521,215 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
     loadInvites();
     loadAdminForms();
     loadAudits();
-  }, [canConfig, canManageForms, canIntegrations, canAudit, loadConfig, loadInvites, loadAdminForms, loadAudits]);
+    void loadLeaveAndBenefitsAdmin();
+  }, [
+    canConfig,
+    canManageForms,
+    canIntegrations,
+    canAudit,
+    routeSubTab,
+    loadConfig,
+    loadInvites,
+    loadAdminForms,
+    loadAudits,
+    loadLeaveAndBenefitsAdmin,
+  ]);
+
+  const handleLogoFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    if (!allowed.includes(file.type)) {
+      setError('Logo must be a PNG, JPEG, WEBP, or GIF image (SVG uploads are blocked for security).');
+      return;
+    }
+    if (file.size > 300 * 1024) {
+      setError('Logo file must be 300 KB or smaller.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      setBrandingForm((prev) => ({ ...prev, logoDataUrl: result }));
+      setError(null);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const saveBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBranding(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch<{ branding: BrandingConfig }>('/api/admin/branding', {
+        method: 'PUT',
+        body: JSON.stringify(brandingForm),
+      });
+      const resolved = resolveBranding(res.branding);
+      setBrandingForm(resolved);
+      applyBrandingTheme(resolved);
+      onLookupsChanged();
+      setMessage('Portal, email, and letterhead branding saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save branding configuration');
+    } finally {
+      setSavingBranding(false);
+    }
+  };
+
+  const resetLeavePolicyForm = () => {
+    setEditingLpId(null);
+    setLpCode('');
+    setLpName('');
+    setLpCategory('pto');
+    setLpAccrualHours('4.62');
+    setLpAnnualMax('160');
+    setLpMaxCarryover('80');
+    setLpIsPaid(true);
+    setLpRequiresApproval(true);
+    setLpActive(true);
+    setLpDesc('');
+  };
+
+  const startEditLeavePolicy = (lp: LeavePolicyRecord) => {
+    setEditingLpId(lp.id);
+    setLpCode(lp.code);
+    setLpName(lp.name);
+    setLpCategory(lp.leave_category);
+    setLpAccrualHours(String(lp.accrual_hours_per_period));
+    setLpAnnualMax(String(lp.annual_max_hours));
+    setLpMaxCarryover(String(lp.max_carryover_hours));
+    setLpIsPaid(Boolean(lp.is_paid));
+    setLpRequiresApproval(Boolean(lp.requires_approval));
+    setLpActive(Boolean(lp.active));
+    setLpDesc(lp.description || '');
+  };
+
+  const saveLeavePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    const payload = {
+      code: lpCode.trim(),
+      name: lpName.trim(),
+      leave_category: lpCategory,
+      accrual_hours_per_period: Number(lpAccrualHours) || 0,
+      annual_max_hours: Number(lpAnnualMax) || 0,
+      max_carryover_hours: Number(lpMaxCarryover) || 0,
+      is_paid: lpIsPaid,
+      requires_approval: lpRequiresApproval,
+      active: lpActive,
+      description: lpDesc.trim(),
+    };
+    try {
+      if (editingLpId) {
+        await apiFetch(`/api/admin/leave-policies/${encodeURIComponent(editingLpId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Leave policy updated.');
+      } else {
+        await apiFetch('/api/admin/leave-policies', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Leave policy created and initialized for active employees.');
+      }
+      resetLeavePolicyForm();
+      await loadLeaveAndBenefitsAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save leave policy');
+    }
+  };
+
+  const deleteLeavePolicy = async (id: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch(`/api/admin/leave-policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (editingLpId === id) resetLeavePolicyForm();
+      setMessage('Leave policy removed or archived.');
+      await loadLeaveAndBenefitsAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete leave policy');
+    }
+  };
+
+  const resetBenefitPlanForm = () => {
+    setEditingBpId(null);
+    setBpCode('');
+    setBpName('');
+    setBpCategory('medical');
+    setBpCarrier('');
+    setBpDesc('');
+    setBpEeCost('0');
+    setBpErCost('0');
+    setBpIsPreTax(true);
+    setBpActive(true);
+  };
+
+  const startEditBenefitPlan = (bp: BenefitPlanRecord) => {
+    setEditingBpId(bp.id);
+    setBpCode(bp.code);
+    setBpName(bp.name);
+    setBpCategory(bp.category);
+    setBpCarrier(bp.carrier || '');
+    setBpDesc(bp.description || '');
+    setBpEeCost(String(bp.employee_cost_per_period));
+    setBpErCost(String(bp.employer_cost_per_period));
+    setBpIsPreTax(Boolean(bp.is_pre_tax));
+    setBpActive(Boolean(bp.active));
+  };
+
+  const saveBenefitPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    const payload = {
+      code: bpCode.trim(),
+      name: bpName.trim(),
+      category: bpCategory,
+      carrier: bpCarrier.trim(),
+      description: bpDesc.trim(),
+      employee_cost_per_period: Number(bpEeCost) || 0,
+      employer_cost_per_period: Number(bpErCost) || 0,
+      is_pre_tax: bpIsPreTax,
+      active: bpActive,
+    };
+    try {
+      if (editingBpId) {
+        await apiFetch(`/api/admin/benefit-plans/${encodeURIComponent(editingBpId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Benefit plan updated.');
+      } else {
+        await apiFetch('/api/admin/benefit-plans', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMessage('Benefit plan created.');
+      }
+      resetBenefitPlanForm();
+      await loadLeaveAndBenefitsAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save benefit plan');
+    }
+  };
+
+  const deleteBenefitPlan = async (id: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiFetch(`/api/admin/benefit-plans/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (editingBpId === id) resetBenefitPlanForm();
+      setMessage('Benefit plan removed or archived.');
+      await loadLeaveAndBenefitsAdmin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete benefit plan');
+    }
+  };
 
   const previewEmployeeId = `${empIdForm.prefix}${empIdForm.separator}${
     empIdForm.includeYear ? `${new Date().getFullYear()}${empIdForm.separator}` : ''
@@ -1306,58 +1621,79 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
             <>
               <button
                 type="button"
-                onClick={() => setSubTab('org')}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'org' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                onClick={() => switchSubTab('org')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'org' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
                 Org &amp; ID Rules
               </button>
               <button
                 type="button"
-                onClick={() => setSubTab('positions')}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'positions' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                onClick={() => switchSubTab('branding')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'branding' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
-                Titles, Positions &amp; Pay Tables
-              </button>
-              <button
-                type="button"
-                onClick={() => setSubTab('processes')}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'processes' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
-                }`}
-              >
-                Process &amp; Letter Templates
+                Branding &amp; Emails
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setSubTab('form_builder');
-                  loadAdminForms();
+                  switchSubTab('leave_benefits');
+                  void loadLeaveAndBenefitsAdmin();
                 }}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'form_builder' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'leave_benefits' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
-                Custom Form Builder
+                Leave &amp; Benefits Plans
               </button>
               <button
                 type="button"
-                onClick={() => setSubTab('fields')}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'fields' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                onClick={() => switchSubTab('positions')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'positions' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
-                Custom Fields &amp; Associations
+                Titles &amp; Pay Tables
+              </button>
+              <button
+                type="button"
+                onClick={() => switchSubTab('processes')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'processes' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
+                }`}
+              >
+                Process &amp; Letters
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  switchSubTab('form_builder');
+                  loadAdminForms();
+                }}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'form_builder' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
+                }`}
+              >
+                Form Builder
+              </button>
+              <button
+                type="button"
+                onClick={() => switchSubTab('fields')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'fields' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
+                }`}
+              >
+                Custom Fields
               </button>
               {canIntegrations && (
                 <button
                   type="button"
-                  onClick={() => setSubTab('okta')}
-                  className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                    subTab === 'okta' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                  onClick={() => switchSubTab('okta')}
+                  className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                    subTab === 'okta' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                   }`}
                 >
                   SSO, SCIM &amp; SMTP
@@ -1366,11 +1702,11 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
               <button
                 type="button"
                 onClick={() => {
-                  setSubTab('rbac');
+                  switchSubTab('rbac');
                   void loadInvites();
                 }}
-                className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                  subTab === 'rbac' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                  subTab === 'rbac' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
                 }`}
               >
                 Users, Invites &amp; RBAC
@@ -1381,22 +1717,22 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
             <button
               type="button"
               onClick={() => {
-                setSubTab('form_builder');
+                switchSubTab('form_builder');
                 loadAdminForms();
               }}
-              className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                subTab === 'form_builder' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+              className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                subTab === 'form_builder' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563]'
               }`}
             >
-              Custom Form Builder
+              Form Builder
             </button>
           )}
           {!canConfig && canIntegrations && (
             <button
               type="button"
-              onClick={() => setSubTab('okta')}
-              className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                subTab === 'okta' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+              onClick={() => switchSubTab('okta')}
+              className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                subTab === 'okta' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563]'
               }`}
             >
               SSO, SCIM &amp; SMTP
@@ -1406,11 +1742,11 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
             <button
               type="button"
               onClick={() => {
-                setSubTab('audit');
+                switchSubTab('audit');
                 loadAudits();
               }}
-              className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
-                subTab === 'audit' ? 'border-[#1D4E89] text-[#1D4E89]' : 'border-transparent text-[#4B5563]'
+              className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap shrink-0 ${
+                subTab === 'audit' ? 'border-accent text-accent' : 'border-transparent text-[#4B5563] hover:text-[#111827]'
               }`}
             >
               Audit Logs
@@ -4206,6 +4542,623 @@ export function AdminModule({ user, lookups, onLookupsChanged, onImpersonateUser
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {subTab === 'branding' && canConfig && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+          <form onSubmit={saveBranding} className="lg:col-span-7 bg-white border border-[#CBD5E1]">
+            <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-[#111827]">
+                <Palette className="w-4 h-4 text-accent" />
+                <span>Portal, Email &amp; Letterhead Branding</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBrandingForm({ ...DEFAULT_BRANDING_CONFIG })}
+                className="px-2.5 py-1 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[11px] font-medium"
+              >
+                Reset to Defaults
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Portal Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={brandingForm.portalName}
+                    onChange={(e) => setBrandingForm({ ...brandingForm, portalName: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    placeholder="JDM HRIS"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Organization Tagline</label>
+                  <input
+                    type="text"
+                    value={brandingForm.tagline}
+                    onChange={(e) => setBrandingForm({ ...brandingForm, tagline: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    placeholder="Workforce & Payroll Administration"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium mb-1">Top Chrome Header Color</label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={brandingForm.primaryColor}
+                      onChange={(e) => setBrandingForm({ ...brandingForm, primaryColor: e.target.value })}
+                      className="h-8 w-10 border border-[#CBD5E1] bg-white p-0.5 cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={brandingForm.primaryColor}
+                      onChange={(e) => setBrandingForm({ ...brandingForm, primaryColor: e.target.value })}
+                      className="flex-1 h-8 px-2.5 border border-[#CBD5E1] font-mono"
+                      placeholder="#162B49"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Interactive Accent Color</label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={brandingForm.accentColor}
+                      onChange={(e) => setBrandingForm({ ...brandingForm, accentColor: e.target.value })}
+                      className="h-8 w-10 border border-[#CBD5E1] bg-white p-0.5 cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={brandingForm.accentColor}
+                      onChange={(e) => setBrandingForm({ ...brandingForm, accentColor: e.target.value })}
+                      className="flex-1 h-8 px-2.5 border border-[#CBD5E1] font-mono"
+                      placeholder="#1D4E89"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-[#E2E8F0]">
+                <label className="block font-medium">Organization Logo (PNG, JPEG, WEBP, GIF up to 300 KB or HTTPS URL)</label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onChange={handleLogoFileUpload}
+                    className="text-[11px]"
+                  />
+                  {brandingForm.logoDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setBrandingForm({ ...brandingForm, logoDataUrl: '' })}
+                      className="px-2 py-1 border border-[#CBD5E1] bg-white hover:bg-[#F6F8FA] text-[11px]"
+                    >
+                      Clear Logo
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={brandingForm.logoDataUrl}
+                  onChange={(e) => setBrandingForm({ ...brandingForm, logoDataUrl: e.target.value })}
+                  placeholder="https://example.org/logo.png or uploaded raster image"
+                  className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono text-[11px]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 pt-1 border-t border-[#E2E8F0]">
+                <div>
+                  <label className="block font-medium mb-1">Email Banner Subtitle</label>
+                  <input
+                    type="text"
+                    value={brandingForm.emailHeaderText}
+                    onChange={(e) => setBrandingForm({ ...brandingForm, emailHeaderText: e.target.value })}
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    placeholder="Official Workforce & HR Notification"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Email &amp; Letter Footer Disclaimer</label>
+                  <textarea
+                    rows={2}
+                    value={brandingForm.emailFooterText}
+                    onChange={(e) => setBrandingForm({ ...brandingForm, emailFooterText: e.target.value })}
+                    className="w-full p-2 border border-[#CBD5E1]"
+                    placeholder="Confidential HR communication..."
+                  />
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={brandingForm.showLetterhead}
+                    onChange={(e) => setBrandingForm({ ...brandingForm, showLetterhead: e.target.checked })}
+                  />
+                  <span>Include branded organization letterhead at the top of generated letters and printed forms</span>
+                </label>
+              </div>
+
+              <div className="pt-2 border-t border-[#E2E8F0] flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingBranding}
+                  className="h-8 px-4 bg-accent hover:bg-accent-hover text-white font-semibold disabled:opacity-50"
+                >
+                  {savingBranding ? 'Saving Branding...' : 'Save Branding Settings'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Live Portal, Email & Letterhead Preview */}
+          <div className="lg:col-span-5 space-y-4">
+            <div className="bg-white border border-[#CBD5E1]">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] font-semibold text-[#111827]">
+                Live Portal Chrome &amp; Email Banner Preview
+              </div>
+              <div className="p-4 space-y-4">
+                <div>
+                  <div className="text-[11px] font-medium text-[#4B5563] mb-1.5">Application Header Bar</div>
+                  <div
+                    className="h-12 px-4 flex items-center justify-between text-white border border-[#CBD5E1]"
+                    style={{ backgroundColor: brandingForm.primaryColor || '#162B49' }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {brandingForm.logoDataUrl && (
+                        <img
+                          src={brandingForm.logoDataUrl}
+                          alt="Logo preview"
+                          className="h-6 max-w-[96px] object-contain bg-white/95 px-1 py-0.5"
+                        />
+                      )}
+                      <span className="font-semibold text-sm truncate">
+                        {brandingForm.portalName || 'JDM HRIS'}
+                      </span>
+                    </div>
+                    <span
+                      className="px-2.5 py-1 text-[11px] font-semibold text-white shrink-0"
+                      style={{ backgroundColor: brandingForm.accentColor || '#1D4E89' }}
+                    >
+                      Action
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-medium text-[#4B5563] mb-1.5">Transactional Email Preview</div>
+                  <div className="border border-[#CBD5E1] bg-white">
+                    <div
+                      className="px-4 py-3 text-white flex items-center gap-2.5"
+                      style={{ backgroundColor: brandingForm.primaryColor || '#162B49' }}
+                    >
+                      {brandingForm.logoDataUrl && (
+                        <img
+                          src={brandingForm.logoDataUrl}
+                          alt="Email logo"
+                          className="h-6 max-w-[96px] object-contain bg-white px-1 py-0.5"
+                        />
+                      )}
+                      <div>
+                        <div className="font-semibold text-xs">{brandingForm.portalName || 'JDM HRIS'}</div>
+                        <div className="text-[10px] text-white/80">
+                          {brandingForm.emailHeaderText || 'Official Workforce Notification'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="p-3 text-[11px] text-[#374151] space-y-2">
+                      <p>Hello Employee,</p>
+                      <p>Your account or time-off request notification appears cleanly inside this branded wrapper.</p>
+                      <div
+                        className="inline-block px-3 py-1 text-white font-semibold text-[11px]"
+                        style={{ backgroundColor: brandingForm.accentColor || '#1D4E89' }}
+                      >
+                        Open Portal
+                      </div>
+                    </div>
+                    <div className="px-3 py-2 bg-[#F6F8FA] border-t border-[#E2E8F0] text-[10px] text-[#4B5563]">
+                      {brandingForm.emailFooterText || 'Sent automatically.'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3 bg-[#F6F8FA] border border-[#E2E8F0] text-[11px] text-[#4B5563]">
+                  <div className="font-semibold text-[#111827] mb-1">Available Letter Merge Tokens</div>
+                  <div className="font-mono space-y-0.5">
+                    <div>{'{{portal_name}}'} — Portal / organization display name</div>
+                    <div>{'{{company_tagline}}'} — Organization tagline</div>
+                    <div>{'{{brand_footer}}'} — Letter / email footer text</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'leave_benefits' && canConfig && (
+        <div className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Leave Policies CRUD */}
+            <form onSubmit={saveLeavePolicy} className="lg:col-span-5 bg-white border border-[#CBD5E1]">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <h3 className="font-semibold text-[#111827]">
+                  {editingLpId ? 'Edit Leave Policy' : 'Add Leave / PTO Accrual Policy'}
+                </h3>
+                {editingLpId && (
+                  <button type="button" onClick={resetLeavePolicyForm} className="text-accent hover:underline">
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <div className="p-4 space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Policy Code *</label>
+                    <input
+                      type="text"
+                      required
+                      value={lpCode}
+                      onChange={(e) => setLpCode(e.target.value.toUpperCase())}
+                      placeholder="PTO"
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Leave Category</label>
+                    <select
+                      value={lpCategory}
+                      onChange={(e) => setLpCategory(e.target.value as LeaveCategory)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                    >
+                      <option value="pto">PTO / Vacation</option>
+                      <option value="sick">Sick / Safe Leave</option>
+                      <option value="floating">Floating Holiday</option>
+                      <option value="parental">Parental Leave</option>
+                      <option value="bereavement">Bereavement</option>
+                      <option value="unpaid">Unpaid Leave</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Policy Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={lpName}
+                    onChange={(e) => setLpName(e.target.value)}
+                    placeholder="Paid Time Off (PTO)"
+                    className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block font-medium mb-1">Hrs / Period</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={lpAccrualHours}
+                      onChange={(e) => setLpAccrualHours(e.target.value)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Annual Cap (hrs)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={lpAnnualMax}
+                      onChange={(e) => setLpAnnualMax(e.target.value)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Carryover Max</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={lpMaxCarryover}
+                      onChange={(e) => setLpMaxCarryover(e.target.value)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Policy Description</label>
+                  <textarea
+                    rows={2}
+                    value={lpDesc}
+                    onChange={(e) => setLpDesc(e.target.value)}
+                    className="w-full p-2 border border-[#CBD5E1]"
+                    placeholder="Accrual rules, waiting periods, or statutory notes..."
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4">
+                  <label className="inline-flex items-center gap-1.5">
+                    <input type="checkbox" checked={lpIsPaid} onChange={(e) => setLpIsPaid(e.target.checked)} />
+                    <span>Paid Leave</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={lpRequiresApproval}
+                      onChange={(e) => setLpRequiresApproval(e.target.checked)}
+                    />
+                    <span>Requires Manager / HR Approval</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input type="checkbox" checked={lpActive} onChange={(e) => setLpActive(e.target.checked)} />
+                    <span>Active</span>
+                  </label>
+                </div>
+                <button type="submit" className="w-full h-8 bg-accent hover:bg-accent-hover text-white font-semibold">
+                  {editingLpId ? 'Save Policy Changes' : 'Create Leave Policy'}
+                </button>
+              </div>
+            </form>
+
+            <div className="lg:col-span-7 bg-white border border-[#CBD5E1]">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <h3 className="font-semibold text-[#111827]">Configured Leave Policies ({leavePolicies.length})</h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#CBD5E1] bg-[#F6F8FA] text-[#4B5563]">
+                      <th className="py-2 px-3">Code / Name</th>
+                      <th className="py-2 px-3 text-right">Accrual/Pd</th>
+                      <th className="py-2 px-3 text-right">Annual Cap</th>
+                      <th className="py-2 px-3">Paid / Status</th>
+                      <th className="py-2 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0]">
+                    {leavePolicies.map((lp) => (
+                      <tr key={lp.id} className="hover:bg-[#F6F8FA]">
+                        <td className="py-2 px-3">
+                          <div className="font-semibold text-[#111827]">
+                            <span className="font-mono text-accent">{lp.code}</span> — {lp.name}
+                          </div>
+                          <div className="text-[11px] text-[#4B5563]">
+                            {lp.leave_category.toUpperCase()} {lp.description ? `· ${lp.description}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          {lp.accrual_hours_per_period.toFixed(2)}h
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          {lp.annual_max_hours}h
+                        </td>
+                        <td className="py-2 px-3 font-mono text-[11px]">
+                          {lp.is_paid ? 'PAID' : 'UNPAID'} · {lp.active ? 'ACTIVE' : 'ARCHIVED'}
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => startEditLeavePolicy(lp)}
+                              className="text-accent hover:underline font-medium"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteLeavePolicy(lp.id)}
+                              className="text-[#4B5563] hover:text-red-700"
+                              title="Delete or Archive Policy"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {leavePolicies.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-6 px-3 text-[#4B5563]">
+                          No leave policies configured yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          {/* Benefit Plans CRUD */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <form onSubmit={saveBenefitPlan} className="lg:col-span-5 bg-white border border-[#CBD5E1]">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <h3 className="font-semibold text-[#111827]">
+                  {editingBpId ? 'Edit Benefit Plan' : 'Add Benefit Plan'}
+                </h3>
+                {editingBpId && (
+                  <button type="button" onClick={resetBenefitPlanForm} className="text-accent hover:underline">
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+              <div className="p-4 space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Plan Code *</label>
+                    <input
+                      type="text"
+                      required
+                      value={bpCode}
+                      onChange={(e) => setBpCode(e.target.value.toUpperCase())}
+                      placeholder="MED-PPO"
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Category</label>
+                    <select
+                      value={bpCategory}
+                      onChange={(e) => setBpCategory(e.target.value as BenefitCategory)}
+                      className="w-full h-8 px-2 border border-[#CBD5E1] bg-white"
+                    >
+                      <option value="medical">Medical</option>
+                      <option value="dental">Dental</option>
+                      <option value="vision">Vision</option>
+                      <option value="retirement_401k">401(k) / Retirement</option>
+                      <option value="life_disability">Life &amp; Disability</option>
+                      <option value="hsa_fsa">HSA / FSA</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Plan Name *</label>
+                    <input
+                      type="text"
+                      required
+                      value={bpName}
+                      onChange={(e) => setBpName(e.target.value)}
+                      placeholder="PPO Medical Select"
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Carrier</label>
+                    <input
+                      type="text"
+                      value={bpCarrier}
+                      onChange={(e) => setBpCarrier(e.target.value)}
+                      placeholder="Regence / Delta"
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1]"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium mb-1">Employee Cost / Period ($)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={bpEeCost}
+                      onChange={(e) => setBpEeCost(e.target.value)}
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1">Employer Cost / Period ($)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={bpErCost}
+                      onChange={(e) => setBpErCost(e.target.value)}
+                      className="w-full h-8 px-2.5 border border-[#CBD5E1] font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Plan Description</label>
+                  <textarea
+                    rows={2}
+                    value={bpDesc}
+                    onChange={(e) => setBpDesc(e.target.value)}
+                    className="w-full p-2 border border-[#CBD5E1]"
+                    placeholder="Summary of deductibles, coverage tiers, and payroll tax treatment..."
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4">
+                  <label className="inline-flex items-center gap-1.5">
+                    <input type="checkbox" checked={bpIsPreTax} onChange={(e) => setBpIsPreTax(e.target.checked)} />
+                    <span>Section 125 Pre-Tax Payroll Sync</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input type="checkbox" checked={bpActive} onChange={(e) => setBpActive(e.target.checked)} />
+                    <span>Active</span>
+                  </label>
+                </div>
+                <button type="submit" className="w-full h-8 bg-accent hover:bg-accent-hover text-white font-semibold">
+                  {editingBpId ? 'Save Plan Changes' : 'Create Benefit Plan'}
+                </button>
+              </div>
+            </form>
+
+            <div className="lg:col-span-7 bg-white border border-[#CBD5E1]">
+              <div className="px-4 py-2.5 bg-[#F6F8FA] border-b border-[#CBD5E1] flex items-center justify-between">
+                <h3 className="font-semibold text-[#111827]">Configured Benefit Plans ({benefitPlans.length})</h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#CBD5E1] bg-[#F6F8FA] text-[#4B5563]">
+                      <th className="py-2 px-3">Plan</th>
+                      <th className="py-2 px-3">Category / Carrier</th>
+                      <th className="py-2 px-3 text-right">EE / Pd</th>
+                      <th className="py-2 px-3 text-right">ER / Pd</th>
+                      <th className="py-2 px-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0]">
+                    {benefitPlans.map((bp) => (
+                      <tr key={bp.id} className="hover:bg-[#F6F8FA]">
+                        <td className="py-2 px-3">
+                          <div className="font-semibold text-[#111827]">
+                            <span className="font-mono text-accent">{bp.code}</span> — {bp.name}
+                          </div>
+                          <div className="text-[11px] text-[#4B5563]">
+                            {bp.is_pre_tax ? 'Pre-Tax' : 'Post-Tax'} · {bp.active ? 'Active' : 'Archived'}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-[#374151]">
+                          <div className="font-mono text-[11px] uppercase">{bp.category.replace('_', ' ')}</div>
+                          <div className="text-[11px] text-[#4B5563]">{bp.carrier || '—'}</div>
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          ${bp.employee_cost_per_period.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          ${bp.employer_cost_per_period.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => startEditBenefitPlan(bp)}
+                              className="text-accent hover:underline font-medium"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteBenefitPlan(bp.id)}
+                              className="text-[#4B5563] hover:text-red-700"
+                              title="Delete or Archive Plan"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {benefitPlans.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-6 px-3 text-[#4B5563]">
+                          No benefit plans configured yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

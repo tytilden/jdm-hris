@@ -23,6 +23,8 @@ import { JobTitleSelect } from './JobTitleSelect.tsx';
 interface DirectoryModuleProps {
   user: AuthUser;
   lookups: LookupsData | null;
+  routeEmployeeId?: string | null;
+  onSelectEmployeeRoute?: (employeeId: string | null) => void;
   onLookupsChanged?: () => Promise<void> | void;
   onImpersonateUser?: (userId: string) => Promise<void> | void;
 }
@@ -85,6 +87,8 @@ function OrgTreeNode({
 export function DirectoryModule({
   user,
   lookups,
+  routeEmployeeId,
+  onSelectEmployeeRoute,
   onLookupsChanged,
   onImpersonateUser,
 }: DirectoryModuleProps) {
@@ -97,9 +101,17 @@ export function DirectoryModule({
   const [deptFilter, setDeptFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
-  // Selected employee drawer & Full 360 Profile modal
+  // Selected employee drawer & Full 360 People Profile
   const [selected, setSelected] = useState<EmployeeRecord | null>(null);
   const [profileModalId, setProfileModalId] = useState<string | null>(null);
+  const activeProfileId = onSelectEmployeeRoute ? routeEmployeeId || null : profileModalId;
+  const setActiveProfileId = (empId: string | null) => {
+    if (onSelectEmployeeRoute) {
+      onSelectEmployeeRoute(empId);
+    } else {
+      setProfileModalId(empId);
+    }
+  };
   const [revealedPii, setRevealedPii] = useState<{
     ssn: string | null;
     bank_name: string | null;
@@ -150,7 +162,7 @@ export function DirectoryModule({
   useEscapeKey(() => {
     setSelected(null);
     setEditMode(false);
-  }, Boolean(selected));
+  }, Boolean(selected) && !activeProfileId && !showCreate);
   useEscapeKey(() => setShowCreate(false), showCreate);
 
   const openDetail = async (emp: EmployeeRecord) => {
@@ -318,6 +330,42 @@ export function DirectoryModule({
     setAssociations(assoc);
   };
 
+  if (activeProfileId && onSelectEmployeeRoute) {
+    return (
+      <>
+        <div className={letterTargetId ? 'print:hidden' : ''}>
+          <EmployeeProfileModal
+            variant="page"
+            employeeId={activeProfileId}
+            allEmployees={employees}
+            user={user}
+            lookups={lookups}
+            onClose={() => setActiveProfileId(null)}
+            onSelectEmployee={(nextId) => setActiveProfileId(nextId)}
+            onUpdated={loadEmployees}
+            onLookupsChanged={onLookupsChanged}
+            onGenerateLetter={(empId) => setLetterTargetId(empId)}
+            onImpersonateUser={onImpersonateUser}
+          />
+        </div>
+        {letterTargetId && (
+          <LetterGeneratorModal
+            employees={employees}
+            templates={lookups?.letterTemplates || []}
+            initialEmployeeId={letterTargetId}
+            canSaveToVault={canVaultWrite}
+            canSendEsign={
+              user.permissions.includes('esign:manage') ||
+              user.permissions.includes('vault:verify') ||
+              user.permissions.includes('admin:config')
+            }
+            onClose={() => setLetterTargetId(null)}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <>
       <div className={letterTargetId ? 'space-y-4 print:hidden' : 'space-y-4'}>
@@ -462,12 +510,12 @@ export function DirectoryModule({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setProfileModalId(emp.id);
+                              setActiveProfileId(emp.id);
                             }}
-                            className="px-2 py-1 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-[#1D4E89] font-semibold inline-flex items-center gap-1"
+                            className="px-2.5 py-1 border border-[#CBD5E1] bg-white hover:bg-[#EDF1F5] text-accent font-semibold inline-flex items-center gap-1"
                           >
                             <Maximize2 className="w-3 h-3" />
-                            <span>360° View</span>
+                            <span>People Profile</span>
                           </button>
                         </td>
                       </tr>
@@ -495,7 +543,7 @@ export function DirectoryModule({
         {/* Employee Slide-Over Detail Panel */}
         {selected && (
           <div className="lg:col-span-5 bg-white border border-[#CBD5E1]">
-            <div className="px-4 py-2.5 bg-[#162B49] text-white flex items-center justify-between gap-2">
+            <div className="px-4 py-2.5 bg-chrome text-white flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-xs font-semibold truncate">
                   {selected.first_name} {selected.last_name} ({selected.employee_number})
@@ -504,11 +552,11 @@ export function DirectoryModule({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setProfileModalId(selected.id)}
-                  className="px-2 py-0.5 bg-[#1D4E89] border border-white/30 text-[11px] font-semibold hover:bg-[#2563A8] flex items-center gap-1"
+                  onClick={() => setActiveProfileId(selected.id)}
+                  className="px-2 py-0.5 bg-accent border border-white/30 text-[11px] font-semibold hover:bg-accent-hover flex items-center gap-1"
                 >
                   <Maximize2 className="w-3 h-3" />
-                  <span>Full 360°</span>
+                  <span>Full Profile</span>
                 </button>
                 {(lookups?.letterTemplates.length || 0) > 0 && (
                   <button
@@ -1202,18 +1250,19 @@ export function DirectoryModule({
 
       </div>
 
-      {profileModalId && (
+      {activeProfileId && !onSelectEmployeeRoute && (
         <EmployeeProfileModal
-          employeeId={profileModalId}
+          variant="modal"
+          employeeId={activeProfileId}
           allEmployees={employees}
           user={user}
           lookups={lookups}
-          onClose={() => setProfileModalId(null)}
-          onSelectEmployee={(nextId) => setProfileModalId(nextId)}
+          onClose={() => setActiveProfileId(null)}
+          onSelectEmployee={(nextId) => setActiveProfileId(nextId)}
           onUpdated={loadEmployees}
           onLookupsChanged={onLookupsChanged}
           onGenerateLetter={(empId) => {
-            setProfileModalId(null);
+            setActiveProfileId(null);
             setLetterTargetId(empId);
           }}
           onImpersonateUser={onImpersonateUser}

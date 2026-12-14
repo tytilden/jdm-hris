@@ -1,6 +1,6 @@
 import nodemailer from 'nodemailer';
 import { decryptField } from './crypto.ts';
-import { getSetting } from './db.ts';
+import { getEffectiveBrandingConfig, getSetting } from './db.ts';
 import type { CompanyProfileConfig, SmtpConfigStored } from './types.ts';
 
 function escapeHtml(raw: string): string {
@@ -128,6 +128,55 @@ export async function sendConfiguredEmail(params: {
   }
 }
 
+function renderBrandedEmailHtml(params: {
+  title: string;
+  bodyHtml: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  footerExtraHtml?: string;
+}): string {
+  const brand = getEffectiveBrandingConfig();
+  const primary = escapeHtml(brand.primaryColor);
+  const accent = escapeHtml(brand.accentColor);
+  const portalName = escapeHtml(brand.portalName);
+  const headerSub = escapeHtml(brand.emailHeaderText || brand.tagline || 'People & HR Operations');
+  const footerText = escapeHtml(brand.emailFooterText);
+  const logoHtml =
+    brand.logoDataUrl && (brand.logoDataUrl.startsWith('https://') || brand.logoDataUrl.startsWith('data:image/'))
+      ? `<img src="${escapeHtml(brand.logoDataUrl)}" alt="${portalName}" style="max-height: 36px; max-width: 140px; display: block; margin-bottom: 8px;" />`
+      : '';
+
+  const ctaHtml =
+    params.ctaLabel && params.ctaUrl
+      ? `<p style="margin: 22px 0;">
+          <a href="${escapeHtml(params.ctaUrl)}" style="display: inline-block; background: ${accent}; color: #ffffff; text-decoration: none; padding: 10px 20px; font-weight: 600; font-size: 13px;">
+            ${escapeHtml(params.ctaLabel)}
+          </a>
+        </p>`
+      : '';
+
+  return `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #F3F5F8; padding: 24px 12px; color: #111827;">
+      <div style="max-width: 580px; margin: 0 auto; background: #ffffff; border: 1px solid #CBD5E1;">
+        <div style="background: ${primary}; color: #ffffff; padding: 18px 24px;">
+          ${logoHtml}
+          <div style="font-size: 16px; font-weight: 700; letter-spacing: 0.2px;">${portalName}</div>
+          <div style="font-size: 12px; opacity: 0.85; margin-top: 2px;">${headerSub}</div>
+        </div>
+        <div style="padding: 24px; line-height: 1.55; font-size: 14px;">
+          <h2 style="margin: 0 0 14px 0; font-size: 17px; color: ${primary};">${escapeHtml(params.title)}</h2>
+          ${params.bodyHtml}
+          ${ctaHtml}
+          ${params.footerExtraHtml || ''}
+        </div>
+        <div style="padding: 14px 24px; background: #F8FAFC; border-top: 1px solid #E2E8F0; font-size: 11px; color: #64748B;">
+          ${footerText}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export async function testSmtpConnectionAndSend(testRecipient?: string): Promise<{
   ok: boolean;
   verified: boolean;
@@ -159,13 +208,19 @@ export async function testSmtpConnectionAndSend(testRecipient?: string): Promise
         feinLast4: '',
         oregonBin: '',
       });
+      const brand = getEffectiveBrandingConfig();
+      const orgLabel = brand.portalName || company.legalName || company.name;
+      const html = renderBrandedEmailHtml({
+        title: 'SMTP Outbound Delivery Verification',
+        bodyHtml: `<p>This is a verification message confirming outbound SMTP email delivery for <strong>${escapeHtml(orgLabel)}</strong> via <code>${escapeHtml(cfg.host)}:${cfg.port}</code>.</p>`,
+      });
       const info = await transporter.sendMail({
         from: cfg.fromName ? `"${cfg.fromName.replace(/["\r\n]/g, '')}" <${cfg.fromEmail}>` : cfg.fromEmail,
         to: cleanRecipient,
         replyTo: cfg.replyTo || undefined,
-        subject: `${company.legalName || company.name} — SMTP Connector Verification`,
-        text: `This is a verification message confirming outbound SMTP delivery from ${company.legalName || company.name} (${cfg.host}:${cfg.port}).`,
-        html: `<p>This is a verification message confirming outbound SMTP delivery from <strong>${escapeHtml(company.legalName || company.name)}</strong> (${escapeHtml(cfg.host)}:${cfg.port}).</p>`,
+        subject: `${orgLabel} — SMTP Connector Verification`,
+        text: `This is a verification message confirming outbound SMTP delivery from ${orgLabel} (${cfg.host}:${cfg.port}).`,
+        html,
       });
       return { ok: true, verified: true, sentTestEmail: true, messageId: info.messageId };
     }
@@ -196,7 +251,8 @@ export async function sendAccountInviteEmail(params: {
     feinLast4: '',
     oregonBin: '',
   });
-  const orgName = company.legalName || company.name || 'JDM Enterprise';
+  const brand = getEffectiveBrandingConfig();
+  const orgName = brand.portalName || company.legalName || company.name || 'JDM Enterprise';
   const expiryDate = params.expiresAt.slice(0, 10);
 
   const subject = `${orgName} — Complete Your Account Setup`;
@@ -214,20 +270,19 @@ export async function sendAccountInviteEmail(params: {
     .filter(Boolean)
     .join('\n');
 
-  const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #111827; max-width: 560px; line-height: 1.5;">
-      <h2 style="color: #162B49; margin-bottom: 12px;">${escapeHtml(orgName)} — Account Setup</h2>
+  const html = renderBrandedEmailHtml({
+    title: 'Complete Your Account Setup',
+    bodyHtml: `
       <p>Hello ${escapeHtml(params.displayName)},</p>
-      <p>An account (<strong>${escapeHtml(params.roleName)}</strong>) has been prepared for you in the ${escapeHtml(orgName)} portal. Click the link below to set your password and activate your access:</p>
-      <p style="margin: 20px 0;">
-        <a href="${escapeHtml(params.inviteUrl)}" style="display: inline-block; background: #1D4E89; color: #ffffff; text-decoration: none; padding: 10px 18px; font-weight: 600;">
-          Activate Account &amp; Set Password
-        </a>
-      </p>
+      <p>An account (<strong>${escapeHtml(params.roleName)}</strong>) has been prepared for you in the ${escapeHtml(orgName)} portal. Click the button below to choose your password and activate your access:</p>
+    `,
+    ctaLabel: 'Activate Account & Set Password',
+    ctaUrl: params.inviteUrl,
+    footerExtraHtml: `
       <p style="font-size: 12px; color: #4B5563;">If the button does not open, copy this link into your browser:<br />${escapeHtml(params.inviteUrl)}</p>
       <p style="font-size: 12px; color: #4B5563;">This one-time link expires on ${escapeHtml(expiryDate)}.</p>
-    </div>
-  `;
+    `,
+  });
 
   return sendConfiguredEmail({ to: params.to, subject, text, html });
 }
@@ -245,7 +300,8 @@ export async function sendEsignNotificationEmail(params: {
     feinLast4: '',
     oregonBin: '',
   });
-  const orgName = company.legalName || company.name || 'JDM Enterprise';
+  const brand = getEffectiveBrandingConfig();
+  const orgName = brand.portalName || company.legalName || company.name || 'JDM Enterprise';
 
   const subject = `${orgName} — Document Ready for Electronic Signature: ${params.title}`;
   const text = [
@@ -255,18 +311,15 @@ export async function sendEsignNotificationEmail(params: {
     `Sign in to your portal to review and sign: ${params.portalUrl}`,
   ].join('\n');
 
-  const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #111827; max-width: 560px; line-height: 1.5;">
-      <h2 style="color: #162B49; margin-bottom: 12px;">${escapeHtml(orgName)} — Signature Requested</h2>
+  const html = renderBrandedEmailHtml({
+    title: 'Document Ready for Signature',
+    bodyHtml: `
       <p>Hello ${escapeHtml(params.signerName)},</p>
-      <p>The following document is awaiting your electronic signature: <strong>${escapeHtml(params.title)}</strong>.</p>
-      <p style="margin: 20px 0;">
-        <a href="${escapeHtml(params.portalUrl)}" style="display: inline-block; background: #1D4E89; color: #ffffff; text-decoration: none; padding: 10px 18px; font-weight: 600;">
-          Open Portal to Sign
-        </a>
-      </p>
-    </div>
-  `;
+      <p>The following document is awaiting your electronic review and signature: <strong>${escapeHtml(params.title)}</strong>.</p>
+    `,
+    ctaLabel: 'Open Portal to Sign',
+    ctaUrl: params.portalUrl,
+  });
 
   return sendConfiguredEmail({ to: params.to, subject, text, html });
 }
@@ -284,7 +337,8 @@ export async function sendApplicantVerificationEmail(params: {
     feinLast4: '',
     oregonBin: '',
   });
-  const orgName = company.legalName || company.name || 'JDM Enterprise';
+  const brand = getEffectiveBrandingConfig();
+  const orgName = brand.portalName || company.legalName || company.name || 'JDM Enterprise';
   const expiryDate = params.expiresAt.slice(0, 10);
 
   const subject = `${orgName} — Verify Your Applicant Account Email`;
@@ -299,21 +353,61 @@ export async function sendApplicantVerificationEmail(params: {
     `This verification link expires on ${expiryDate}.`,
   ].join('\n');
 
-  const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #111827; max-width: 560px; line-height: 1.5;">
-      <h2 style="color: #162B49; margin-bottom: 12px;">${escapeHtml(orgName)} — Verify Your Email</h2>
+  const html = renderBrandedEmailHtml({
+    title: 'Verify Your Applicant Email',
+    bodyHtml: `
       <p>Hello ${escapeHtml(params.displayName)},</p>
       <p>Thank you for creating an applicant account with ${escapeHtml(orgName)}. Please confirm your email address to activate your applicant profile and continue your application:</p>
-      <p style="margin: 20px 0;">
-        <a href="${escapeHtml(params.verifyUrl)}" style="display: inline-block; background: #1D4E89; color: #ffffff; text-decoration: none; padding: 10px 18px; font-weight: 600;">
-          Verify Email Address
-        </a>
-      </p>
+    `,
+    ctaLabel: 'Verify Email Address',
+    ctaUrl: params.verifyUrl,
+    footerExtraHtml: `
       <p style="font-size: 12px; color: #4B5563;">If the button does not open, copy this link into your browser:<br />${escapeHtml(params.verifyUrl)}</p>
       <p style="font-size: 12px; color: #4B5563;">This verification link expires on ${escapeHtml(expiryDate)}.</p>
-    </div>
-  `;
+    `,
+  });
 
   return sendConfiguredEmail({ to: params.to, subject, text, html });
 }
+
+export async function sendTimeOffDecisionEmail(params: {
+  to: string;
+  employeeName: string;
+  policyName: string;
+  startDate: string;
+  endDate: string;
+  hours: number;
+  status: 'approved' | 'denied';
+  reviewerName: string;
+  comment?: string;
+}): Promise<{ sent: boolean; messageId?: string; error?: string }> {
+  const cfg = getEffectiveSmtpConfig();
+  if (!cfg.enabled) {
+    return { sent: false, error: 'SMTP disabled' };
+  }
+  const brand = getEffectiveBrandingConfig();
+  const orgName = brand.portalName || 'JDM HRIS';
+  const label = params.status === 'approved' ? 'Approved' : 'Denied';
+  const subject = `${orgName} — Time-Off Request ${label} (${params.startDate} to ${params.endDate})`;
+  const text = [
+    `Hello ${params.employeeName},`,
+    '',
+    `Your ${params.policyName} request for ${params.hours} hours (${params.startDate} to ${params.endDate}) has been ${label.toLowerCase()} by ${params.reviewerName}.`,
+    params.comment ? `Note: ${params.comment}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const html = renderBrandedEmailHtml({
+    title: `Time-Off Request ${label}`,
+    bodyHtml: `
+      <p>Hello ${escapeHtml(params.employeeName)},</p>
+      <p>Your <strong>${escapeHtml(params.policyName)}</strong> request for <strong>${params.hours} hours</strong> (${escapeHtml(params.startDate)} through ${escapeHtml(params.endDate)}) has been <strong>${escapeHtml(label)}</strong> by ${escapeHtml(params.reviewerName)}.</p>
+      ${params.comment ? `<p style="padding: 10px 12px; background: #F8FAFC; border: 1px solid #E2E8F0;"><strong>Reviewer note:</strong> ${escapeHtml(params.comment)}</p>` : ''}
+    `,
+  });
+
+  return sendConfiguredEmail({ to: params.to, subject, text, html });
+}
+
 

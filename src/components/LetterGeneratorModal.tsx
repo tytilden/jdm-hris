@@ -2,7 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { FileText, Printer, Download, Lock, X, FileSignature } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { useEscapeKey } from '../lib/useEscapeKey.ts';
-import type { EmployeeRecord, LetterTemplateRecord } from '../types.ts';
+import type { BrandingConfig, EmployeeRecord, LetterTemplateRecord } from '../types.ts';
+
+interface LetterBranding extends BrandingConfig {
+  legalName?: string;
+}
 
 interface LetterGeneratorModalProps {
   employees: EmployeeRecord[];
@@ -37,6 +41,7 @@ export function LetterGeneratorModal({
   const [docTitle, setDocTitle] = useState('');
   const [docCategory, setDocCategory] = useState('Offer / Contract');
   const [bodyText, setBodyText] = useState('');
+  const [letterBranding, setLetterBranding] = useState<LetterBranding | null>(null);
   const [busy, setBusy] = useState(false);
   const [savingVault, setSavingVault] = useState(false);
   const [sendingEsign, setSendingEsign] = useState(false);
@@ -59,13 +64,19 @@ export function LetterGeneratorModal({
     setMessage(null);
     setBusy(true);
     try {
-      const res = await apiFetch<{ title: string; doc_category: string; rendered_text: string }>('/api/letters/render', {
+      const res = await apiFetch<{
+        title: string;
+        doc_category: string;
+        rendered_text: string;
+        branding?: LetterBranding;
+      }>('/api/letters/render', {
         method: 'POST',
         body: JSON.stringify({ employee_id: employeeId, template_id: templateId }),
       });
       setDocTitle(res.title);
       setDocCategory(res.doc_category);
       setBodyText(res.rendered_text);
+      if (res.branding) setLetterBranding(res.branding);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to generate document');
     } finally {
@@ -244,16 +255,36 @@ export function LetterGeneratorModal({
                       type="button"
                       disabled={busy}
                       onClick={handleGenerate}
-                      className="text-[#1D4E89] hover:underline font-medium"
+                      className="text-accent hover:underline font-medium"
                     >
                       {busy ? 'Merging...' : 'Re-merge from Record'}
                     </button>
                   </div>
+                  {letterBranding?.showLetterhead && (
+                    <div className="px-4 py-2.5 border border-b-0 border-[#CBD5E1] bg-white flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        {letterBranding.logoDataUrl && (
+                          <img
+                            src={letterBranding.logoDataUrl}
+                            alt={letterBranding.portalName}
+                            className="h-7 w-auto max-w-[100px] object-contain"
+                          />
+                        )}
+                        <div>
+                          <div className="text-xs font-bold text-[#111827]">
+                            {letterBranding.legalName || letterBranding.portalName}
+                          </div>
+                          <div className="text-[11px] text-[#4B5563]">{letterBranding.tagline}</div>
+                        </div>
+                      </div>
+                      <div className="text-[10px] font-mono text-[#6B7280] uppercase">{docCategory}</div>
+                    </div>
+                  )}
                   <textarea
-                    rows={14}
+                    rows={13}
                     value={bodyText}
                     onChange={(e) => setBodyText(e.target.value)}
-                    className="w-full p-3 border border-[#CBD5E1] font-mono text-xs leading-relaxed bg-[#F6F8FA] focus:bg-white focus:outline-none focus:border-[#1D4E89]"
+                    className="w-full p-3 border border-[#CBD5E1] font-mono text-xs leading-relaxed bg-[#F6F8FA] focus:bg-white focus:outline-none focus:border-accent"
                   />
                 </div>
               </>
@@ -310,9 +341,32 @@ export function LetterGeneratorModal({
         </div>
       </div>
 
-      {/* Print-only clean letter layout */}
-      <div className="hidden print:block p-10 bg-white text-black font-serif text-sm whitespace-pre-wrap leading-relaxed">
-        {bodyText}
+      {/* Print-only clean letter layout with optional letterhead */}
+      <div className="hidden print:block p-10 bg-white text-black font-serif text-sm leading-relaxed">
+        {letterBranding?.showLetterhead && (
+          <div className="border-b-2 border-[#CBD5E1] pb-4 mb-6 flex items-center justify-between gap-4 font-sans">
+            <div className="flex items-center gap-3">
+              {letterBranding.logoDataUrl && (
+                <img
+                  src={letterBranding.logoDataUrl}
+                  alt={letterBranding.portalName}
+                  className="h-10 w-auto max-w-[140px] object-contain"
+                />
+              )}
+              <div>
+                <div className="text-base font-bold text-[#111827]">
+                  {letterBranding.legalName || letterBranding.portalName}
+                </div>
+                <div className="text-xs text-[#4B5563]">{letterBranding.tagline}</div>
+              </div>
+            </div>
+            <div className="text-right text-xs text-[#4B5563]">
+              <div>{docTitle}</div>
+              <div>{new Date().toISOString().slice(0, 10)}</div>
+            </div>
+          </div>
+        )}
+        <div className="whitespace-pre-wrap">{bodyText}</div>
       </div>
     </>
   );

@@ -12,6 +12,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { apiFetch, setSessionToken } from '../lib/api.ts';
+import { resolveBranding } from '../lib/branding.ts';
 import type { AuthStatusResponse, AuthUser, JobPostingRecord } from '../types.ts';
 
 interface PublicJobsPageProps {
@@ -258,11 +259,12 @@ export function PublicJobsPage({ status, onAuthenticated, onSwitchToEmployeeLogi
   };
 
   const verificationEnabled = Boolean(status.applicantPortal?.requireEmailVerification);
+  const brand = resolveBranding(status.branding);
 
   return (
     <div className="min-h-screen bg-[#EDF1F5] flex flex-col">
       {/* Top Institutional Bar */}
-      <header className="h-12 bg-[#162B49] text-white border-b border-[#0F1F36] px-6 flex items-center justify-between gap-6 shrink-0">
+      <header className="h-12 bg-chrome text-white border-b border-black/20 px-6 flex items-center justify-between gap-6 shrink-0">
         <div className="flex items-center gap-4 min-w-0">
           <button
             type="button"
@@ -271,11 +273,18 @@ export function PublicJobsPage({ status, onAuthenticated, onSwitchToEmployeeLogi
               setError(null);
               setMessage(null);
             }}
-            className="text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="flex items-center gap-2 text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
           >
-            {companyName}
+            {brand.logoDataUrl && (
+              <img
+                src={brand.logoDataUrl}
+                alt={brand.portalName}
+                className="h-7 w-auto max-w-[110px] object-contain bg-white/95 px-1.5 py-0.5"
+              />
+            )}
+            <span>{companyName || brand.portalName}</span>
           </button>
-          <span className="text-xs text-slate-300 border-l border-[#32598F] pl-4 whitespace-nowrap shrink-0">
+          <span className="text-xs text-slate-200 border-l border-white/25 pl-4 whitespace-nowrap shrink-0">
             Careers &amp; Open Positions
           </span>
         </div>
@@ -289,8 +298,8 @@ export function PublicJobsPage({ status, onAuthenticated, onSwitchToEmployeeLogi
             }}
             className={`px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
               panelMode === 'board'
-                ? 'bg-[#1D4E89] text-white'
-                : 'text-slate-200 hover:text-white hover:bg-[#1E3A61]'
+                ? 'bg-accent text-white'
+                : 'text-slate-200 hover:text-white hover:bg-chrome-hover'
             }`}
           >
             Open Positions ({jobs.length})
@@ -472,7 +481,7 @@ export function PublicJobsPage({ status, onAuthenticated, onSwitchToEmployeeLogi
                         type="button"
                         onClick={() => setSelectedJobId(job.id)}
                         className={`w-full text-left p-4 transition-colors block ${
-                          isSelected ? 'bg-[#EDF1F5] border-l-4 border-l-[#1D4E89]' : 'hover:bg-[#F6F8FA]'
+                          isSelected ? 'bg-[#EDF4FB] ring-1 ring-inset ring-accent' : 'hover:bg-[#F6F8FA]'
                         }`}
                       >
                         <div className="font-mono text-[11px] text-[#1D4E89] font-semibold">

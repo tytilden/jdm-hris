@@ -21,7 +21,18 @@ import {
   resolveVaultPath,
   sha256Hex,
 } from './crypto.ts';
-import { db, generateNextEmployeeNumber, getSetting, setSetting, VAULT_DIR, writeAuditLog } from './db.ts';
+import {
+  db,
+  DEFAULT_BRANDING,
+  generateNextEmployeeNumber,
+  getEffectiveBrandingConfig,
+  getSetting,
+  isValidBrandingLogoUrl,
+  sanitizeBrandingConfig,
+  setSetting,
+  VAULT_DIR,
+  writeAuditLog,
+} from './db.ts';
 import { renderLetterTextForEmployee } from './formsAndEsign.ts';
 import {
   getEffectiveSmtpConfig,
@@ -29,9 +40,11 @@ import {
   sendApplicantVerificationEmail,
   testSmtpConnectionAndSend,
 } from './mailer.ts';
+import { getEmployeeLeaveBalances } from './timeOffAndBenefits.ts';
 import type {
   ApplicantPortalConfig,
   AuthUser,
+  BrandingConfig,
   CompanyProfileConfig,
   EmployeeIdConfig,
   OktaConfigStored,
@@ -258,6 +271,27 @@ export function registerApiRoutes(app: Express): void {
           .all(req.authUser.employee_id)
       : [];
 
+    const perms = req.authUser?.permissions || [];
+    const isHrOrPayroll = perms.includes('directory:write') || perms.includes('payroll:run') || perms.includes('admin:config');
+    const pendingTimeOffCount = isHrOrPayroll
+      ? (db.prepare("SELECT COUNT(*) AS cnt FROM time_off_requests WHERE status = 'pending'").get() as { cnt: number }).cnt
+      : req.authUser?.employee_id
+        ? (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM time_off_requests tr
+                 JOIN employees e ON e.id = tr.employee_id
+                 WHERE tr.status = 'pending' AND e.manager_id = ?`,
+              )
+              .get(req.authUser.employee_id) as { cnt: number }
+          ).cnt
+        : 0;
+
+    const myLeaveBalances = req.authUser?.employee_id ? getEmployeeLeaveBalances(req.authUser.employee_id) : [];
+    const myLeaveAvailableHours = myLeaveBalances
+      .filter((b) => Number(b['is_paid'] || 0) === 1)
+      .reduce((sum, b) => sum + Number(b['available_hours'] || 0), 0);
+
     res.json({
       counts: {
         totalEmployees: empCounts.total || 0,
@@ -267,7 +301,9 @@ export function registerApiRoutes(app: Express): void {
         openWorkflows,
         pendingDocs,
         departments: deptCount,
+        pendingTimeOffCount,
       },
+      myLeaveAvailableHours: Math.round(myLeaveAvailableHours * 100) / 100,
       latestPayrollRun: latestRun || null,
       recentAudits,
       myWorkflows,
@@ -710,6 +746,45 @@ export function registerApiRoutes(app: Express): void {
           .get(jobTitleStr, jobTitleStr) || null
       : null;
 
+    const canSeeLeaveAndBenefits =
+      isAdminOrHr || isSelf || perms.includes('payroll:read') || empRow['manager_id'] === req.authUser?.employee_id;
+    const leaveBalances = canSeeLeaveAndBenefits ? getEmployeeLeaveBalances(id) : [];
+    const leaveLedger = canSeeLeaveAndBenefits
+      ? db
+          .prepare(
+            `SELECT ll.*, lp.code AS policy_code, lp.name AS policy_name
+             FROM leave_ledger ll
+             JOIN leave_policies lp ON lp.id = ll.policy_id
+             WHERE ll.employee_id = ?
+             ORDER BY ll.created_at DESC
+             LIMIT 40`,
+          )
+          .all(id)
+      : [];
+    const timeOffRequests = canSeeLeaveAndBenefits
+      ? db
+          .prepare(
+            `SELECT tr.*, lp.code AS policy_code, lp.name AS policy_name, lp.leave_category
+             FROM time_off_requests tr
+             JOIN leave_policies lp ON lp.id = tr.policy_id
+             WHERE tr.employee_id = ?
+             ORDER BY tr.created_at DESC
+             LIMIT 30`,
+          )
+          .all(id)
+      : [];
+    const benefitEnrollments = canSeeLeaveAndBenefits
+      ? db
+          .prepare(
+            `SELECT be.*, bp.code AS plan_code, bp.name AS plan_name, bp.category, bp.carrier, bp.is_pre_tax
+             FROM benefit_enrollments be
+             JOIN benefit_plans bp ON bp.id = be.plan_id
+             WHERE be.employee_id = ?
+             ORDER BY be.updated_at DESC`,
+          )
+          .all(id)
+      : [];
+
     res.json({
       employee: sanitizeEmployeeRow(empRow),
       manager,
@@ -723,6 +798,10 @@ export function registerApiRoutes(app: Express): void {
       payrollProfile,
       recentPaystubs,
       positionDescription,
+      leaveBalances,
+      leaveLedger,
+      timeOffRequests,
+      benefitEnrollments,
     });
     } catch (err) {
       console.error('Error in /api/employees/:id/full:', err);
@@ -2060,6 +2139,7 @@ export function registerApiRoutes(app: Express): void {
         permissions: JSON.parse(String(r['permissions_json'] || '[]')),
       })),
       companyProfile,
+      branding: getEffectiveBrandingConfig(),
     });
   });
 
@@ -2079,6 +2159,7 @@ export function registerApiRoutes(app: Express): void {
       feinLast4: '',
       oregonBin: '',
     });
+    const branding = getEffectiveBrandingConfig();
     const okta = getEffectiveOktaConfig();
     const smtp = getEffectiveSmtpConfig();
     const scimMappings = getSetting<ScimAttributeMapping[]>('scim_attribute_mappings', []);
@@ -2098,6 +2179,7 @@ export function registerApiRoutes(app: Express): void {
     res.json({
       employeeIdConfig,
       companyProfile,
+      branding,
       okta: {
         issuer: okta.issuer,
         clientId: okta.clientId,
@@ -2126,6 +2208,34 @@ export function registerApiRoutes(app: Express): void {
       users,
       encryptionKeyConfigured: hasConfiguredEncryptionKey(),
     });
+  });
+
+  app.put('/api/admin/branding', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as Partial<BrandingConfig>;
+    if (typeof body.logoDataUrl === 'string' && body.logoDataUrl.trim() && !isValidBrandingLogoUrl(body.logoDataUrl)) {
+      res.status(400).json({
+        error: 'Logo must be a valid HTTPS URL, root-relative path, or PNG/JPEG/WEBP/GIF data image under 350 KB (SVG data URIs are blocked)',
+      });
+      return;
+    }
+    const sanitized = sanitizeBrandingConfig({ ...DEFAULT_BRANDING, ...body });
+    setSetting('branding_config', sanitized);
+    writeAuditLog({
+      actorUserId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      actorRole: req.authUser?.role_name,
+      action: 'BRANDING_UPDATED',
+      resourceType: 'system_settings',
+      resourceId: 'branding_config',
+      ipAddress: req.ip,
+      details: {
+        portalName: sanitized.portalName,
+        primaryColor: sanitized.primaryColor,
+        accentColor: sanitized.accentColor,
+        showLetterhead: sanitized.showLetterhead,
+      },
+    });
+    res.json({ branding: sanitized });
   });
 
   app.put('/api/admin/employee-id', requireAuth, requirePermission('admin:config'), (req: AuthenticatedRequest, res) => {
@@ -3268,8 +3378,12 @@ export function registerApiRoutes(app: Express): void {
             : `$${Number(payProfile.rate).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / yr`
           : 'Not configured';
 
+    const brand = getEffectiveBrandingConfig();
     const tokens: Record<string, string> = {
       today_date: new Date().toISOString().slice(0, 10),
+      portal_name: brand.portalName,
+      company_tagline: brand.tagline,
+      brand_footer: brand.emailFooterText,
       company_name: company.legalName || company.name || 'JDM Enterprise',
       company_short_name: company.name || 'JDM',
       company_state: company.state || 'OR',
@@ -3316,6 +3430,10 @@ export function registerApiRoutes(app: Express): void {
       title: `${template.name} — ${tokens['full_name']}`,
       doc_category: template.doc_category,
       rendered_text: renderedText,
+      branding: {
+        ...brand,
+        legalName: company.legalName || company.name || brand.portalName,
+      },
     });
   });
 

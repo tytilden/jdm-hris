@@ -3,6 +3,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type {
   ApplicantPortalConfig,
+  BrandingConfig,
   CompanyProfileConfig,
   EmployeeIdConfig,
   FormFieldDef,
@@ -501,6 +502,102 @@ db.exec(`
     summary TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS leave_policies (
+    id TEXT PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    leave_category TEXT NOT NULL DEFAULT 'pto',
+    accrual_hours_per_period REAL NOT NULL DEFAULT 0,
+    annual_max_hours REAL NOT NULL DEFAULT 240,
+    max_carryover_hours REAL NOT NULL DEFAULT 80,
+    is_paid INTEGER NOT NULL DEFAULT 1,
+    requires_approval INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS leave_balances (
+    id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    accrued_hours REAL NOT NULL DEFAULT 0,
+    used_hours REAL NOT NULL DEFAULT 0,
+    pending_hours REAL NOT NULL DEFAULT 0,
+    carryover_hours REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    UNIQUE(employee_id, policy_id),
+    FOREIGN KEY(employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+    FOREIGN KEY(policy_id) REFERENCES leave_policies(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS leave_ledger (
+    id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    hours_delta REAL NOT NULL,
+    balance_after REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    actor_email TEXT,
+    reference_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+    FOREIGN KEY(policy_id) REFERENCES leave_policies(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS time_off_requests (
+    id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    hours REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    reviewer_user_id TEXT,
+    reviewer_name TEXT,
+    reviewer_comment TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+    FOREIGN KEY(policy_id) REFERENCES leave_policies(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS benefit_plans (
+    id TEXT PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    carrier TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    employee_cost_per_period REAL NOT NULL DEFAULT 0,
+    employer_cost_per_period REAL NOT NULL DEFAULT 0,
+    is_pre_tax INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS benefit_enrollments (
+    id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    coverage_tier TEXT NOT NULL DEFAULT 'employee',
+    status TEXT NOT NULL DEFAULT 'pending',
+    effective_date TEXT NOT NULL,
+    end_date TEXT,
+    employee_cost_per_period REAL NOT NULL DEFAULT 0,
+    employer_cost_per_period REAL NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+    FOREIGN KEY(plan_id) REFERENCES benefit_plans(id) ON DELETE CASCADE
   );
 `);
 
@@ -1152,6 +1249,141 @@ Human Resources
   for (const lt of defaultLetters) {
     insertLetter.run(lt.id, lt.code, lt.name, lt.doc_category, lt.body_template, now, now);
   }
+
+  // Default Branding config
+  const existingBrand = db.prepare("SELECT key FROM system_settings WHERE key = 'branding_config'").get();
+  if (!existingBrand) {
+    const defaultBrand: BrandingConfig = {
+      portalName: 'JDM HRIS',
+      primaryColor: '#162B49',
+      accentColor: '#1D4E89',
+      logoDataUrl: '',
+      tagline: 'People, Payroll & Operations',
+      emailHeaderText: 'People & HR Operations',
+      emailFooterText:
+        'This automated message was issued by your organization personnel portal. Please do not forward confidential links.',
+      showLetterhead: true,
+    };
+    db.prepare('INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+      'branding_config',
+      JSON.stringify(defaultBrand),
+      now,
+    );
+  }
+
+  // Default Leave / PTO Policies
+  const leavePolicyCount = (db.prepare('SELECT COUNT(*) AS cnt FROM leave_policies').get() as { cnt: number }).cnt;
+  if (leavePolicyCount === 0) {
+    const insertLeavePolicy = db.prepare(
+      `INSERT INTO leave_policies
+       (id, code, name, leave_category, accrual_hours_per_period, annual_max_hours, max_carryover_hours, is_paid, requires_approval, active, description, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    );
+    insertLeavePolicy.run(
+      'lp_pto',
+      'PTO',
+      'Paid Time Off',
+      'pto',
+      4.62,
+      240,
+      80,
+      1,
+      1,
+      'Standard biweekly vacation & personal PTO accrual (~15 days/yr).',
+      now,
+      now,
+    );
+    insertLeavePolicy.run(
+      'lp_sick',
+      'OR-SICK',
+      'Oregon Paid Sick Time',
+      'sick',
+      3.08,
+      80,
+      40,
+      1,
+      1,
+      'Protected Oregon statutory sick leave (1 hr per 30 hrs worked, up to 40+ hrs/yr).',
+      now,
+      now,
+    );
+    insertLeavePolicy.run(
+      'lp_float',
+      'FLOAT',
+      'Floating Holiday',
+      'floating',
+      0,
+      16,
+      0,
+      1,
+      1,
+      'Annual discretionary floating holiday hours.',
+      now,
+      now,
+    );
+  }
+
+  // Default Benefit Plans
+  const benefitPlanCount = (db.prepare('SELECT COUNT(*) AS cnt FROM benefit_plans').get() as { cnt: number }).cnt;
+  if (benefitPlanCount === 0) {
+    const insertBenefitPlan = db.prepare(
+      `INSERT INTO benefit_plans
+       (id, code, name, category, carrier, description, employee_cost_per_period, employer_cost_per_period, is_pre_tax, active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    );
+    insertBenefitPlan.run(
+      'bp_med_ppo',
+      'MED-PPO',
+      'Pacific Northwest PPO Medical',
+      'medical',
+      'Regence BlueCross BlueShield',
+      'Comprehensive medical coverage ($500 deductible, $25 primary care copay, nationwide PPO network).',
+      95,
+      320,
+      1,
+      now,
+      now,
+    );
+    insertBenefitPlan.run(
+      'bp_den_std',
+      'DEN-PLUS',
+      'Premier Dental Plan',
+      'dental',
+      'Delta Dental of Oregon',
+      '100% preventive care, 80% basic restorative, $2,000 annual calendar maximum.',
+      18,
+      36,
+      1,
+      now,
+      now,
+    );
+    insertBenefitPlan.run(
+      'bp_vis_std',
+      'VIS-CORE',
+      'Vision Care Plan',
+      'vision',
+      'VSP Vision',
+      'Annual eye exam ($10 copay), frames and contact lens allowance.',
+      6,
+      12,
+      1,
+      now,
+      now,
+    );
+    insertBenefitPlan.run(
+      'bp_ret_401k',
+      'RET-401K',
+      '401(k) Retirement Savings Plan',
+      'retirement_401k',
+      'Fidelity Workplace',
+      'Pre-tax retirement savings with 100% employer match up to 4% of eligible compensation.',
+      0,
+      0,
+      1,
+      now,
+      now,
+    );
+  }
 }
 
 seedMinimalOperationalDefaults();
@@ -1194,6 +1426,62 @@ export function generateNextEmployeeNumber(): string {
     return code;
   });
   return tx();
+}
+
+export const DEFAULT_BRANDING: BrandingConfig = {
+  portalName: 'JDM HRIS',
+  primaryColor: '#162B49',
+  accentColor: '#1D4E89',
+  logoDataUrl: '',
+  tagline: 'People, Payroll & Operations',
+  emailHeaderText: 'People & HR Operations',
+  emailFooterText:
+    'This automated message was issued by your organization personnel portal. Please do not forward confidential links.',
+  showLetterhead: true,
+};
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function isValidBrandingLogoUrl(raw: string): boolean {
+  const val = raw.trim();
+  if (!val) return true;
+  if (val.startsWith('/') && !val.startsWith('//') && val.length <= 300) return true;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(val) && val.length <= 500) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(val) && val.length <= 450_000) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeBrandingConfig(input: Partial<BrandingConfig>): BrandingConfig {
+  const primary = typeof input.primaryColor === 'string' && HEX_COLOR_RE.test(input.primaryColor.trim())
+    ? input.primaryColor.trim().toUpperCase()
+    : DEFAULT_BRANDING.primaryColor;
+  const accent = typeof input.accentColor === 'string' && HEX_COLOR_RE.test(input.accentColor.trim())
+    ? input.accentColor.trim().toUpperCase()
+    : DEFAULT_BRANDING.accentColor;
+  const logoRaw = typeof input.logoDataUrl === 'string' ? input.logoDataUrl.trim() : '';
+  const logoDataUrl = isValidBrandingLogoUrl(logoRaw) ? logoRaw : '';
+
+  return {
+    portalName: (typeof input.portalName === 'string' ? input.portalName.trim() : '').slice(0, 60) || DEFAULT_BRANDING.portalName,
+    primaryColor: primary,
+    accentColor: accent,
+    logoDataUrl,
+    tagline: (typeof input.tagline === 'string' ? input.tagline.trim() : '').slice(0, 120) || DEFAULT_BRANDING.tagline,
+    emailHeaderText:
+      (typeof input.emailHeaderText === 'string' ? input.emailHeaderText.trim() : '').slice(0, 100) ||
+      DEFAULT_BRANDING.emailHeaderText,
+    emailFooterText:
+      (typeof input.emailFooterText === 'string' ? input.emailFooterText.trim() : '').slice(0, 400) ||
+      DEFAULT_BRANDING.emailFooterText,
+    showLetterhead: input.showLetterhead !== undefined ? Boolean(input.showLetterhead) : DEFAULT_BRANDING.showLetterhead,
+  };
+}
+
+export function getEffectiveBrandingConfig(): BrandingConfig {
+  const stored = getSetting<Partial<BrandingConfig>>('branding_config', DEFAULT_BRANDING);
+  return sanitizeBrandingConfig(stored);
 }
 
 export function writeAuditLog(entry: {

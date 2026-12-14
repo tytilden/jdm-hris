@@ -10,6 +10,7 @@ import { registerPayrollRoutes } from './server/payroll.ts';
 import { registerRecruitingRoutes } from './server/recruiting.ts';
 import { registerApiRoutes } from './server/routes.ts';
 import { registerScimRoutes } from './server/scim.ts';
+import { registerTimeOffAndBenefitsRoutes } from './server/timeOffAndBenefits.ts';
 
 const app = express();
 const trustProxyEnv = process.env['TRUST_PROXY']?.trim();
@@ -36,6 +37,7 @@ registerScimRoutes(app);
 registerPayrollRoutes(app);
 registerFormsAndEsignRoutes(app);
 registerRecruitingRoutes(app);
+registerTimeOffAndBenefitsRoutes(app);
 registerApiRoutes(app);
 
 async function startServer() {

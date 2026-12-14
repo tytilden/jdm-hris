@@ -10,7 +10,7 @@ import {
   resolveVaultPath,
   sha256Hex,
 } from './crypto.ts';
-import { db, VAULT_DIR, writeAuditLog } from './db.ts';
+import { db, getEffectiveBrandingConfig, getSetting, VAULT_DIR, writeAuditLog } from './db.ts';
 import { getEffectiveSmtpConfig, sendEsignNotificationEmail } from './mailer.ts';
 import type { CompanyProfileConfig, FormFieldDef, WorkflowStep, WorkflowTemplateStep } from './types.ts';
 
@@ -274,9 +274,13 @@ export function renderLetterTextForEmployee(templateId: string, employeeId: stri
           : `$${Number(payProfile.rate).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / yr`
         : 'Not configured';
 
+  const brand = getEffectiveBrandingConfig();
   const fullName = `${String(emp['first_name'] || '')} ${String(emp['last_name'] || '')}`.trim();
   const tokens: Record<string, string> = {
     today_date: new Date().toISOString().slice(0, 10),
+    portal_name: brand.portalName,
+    company_tagline: brand.tagline,
+    brand_footer: brand.emailFooterText,
     company_name: company.legalName || company.name || 'JDM Enterprise',
     company_short_name: company.name || 'JDM',
     company_state: company.state || 'OR',

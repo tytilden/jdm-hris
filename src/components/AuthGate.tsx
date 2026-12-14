@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 import { apiFetch, setSessionToken } from '../lib/api.ts';
+import { resolveBranding } from '../lib/branding.ts';
 import type { AuthStatusResponse, AuthUser, JobPostingRecord } from '../types.ts';
 
 interface AuthGateProps {
@@ -400,12 +401,23 @@ export function AuthGate({ status, onAuthenticated, onOpenJobsPage }: AuthGatePr
     );
   });
 
+  const brand = resolveBranding(status.branding);
+
   return (
     <div className="min-h-screen bg-[#EDF1F5] flex flex-col">
-      <header className="h-12 bg-[#162B49] text-white border-b border-[#0F1F36] px-6 flex items-center justify-between gap-8">
-        <span className="font-semibold tracking-tight text-sm whitespace-nowrap shrink-0">JDM HRIS</span>
-        <span className="text-xs text-slate-300 whitespace-nowrap shrink-0">
-          {publicCompany} · People &amp; Careers Portal
+      <header className="h-12 bg-chrome text-white border-b border-black/20 px-6 flex items-center justify-between gap-8">
+        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+          {brand.logoDataUrl && (
+            <img
+              src={brand.logoDataUrl}
+              alt={brand.portalName}
+              className="h-7 w-auto max-w-[110px] object-contain bg-white/95 px-1.5 py-0.5"
+            />
+          )}
+          <span className="font-semibold tracking-tight text-sm">{brand.portalName}</span>
+        </div>
+        <span className="text-xs text-slate-200 whitespace-nowrap shrink-0">
+          {publicCompany} · {brand.tagline}
         </span>
       </header>
 
@@ -414,7 +426,7 @@ export function AuthGate({ status, onAuthenticated, onOpenJobsPage }: AuthGatePr
           {/* Left Institutional Summary Rail */}
           <div className="md:col-span-4 bg-[#F6F8FA] border-b md:border-b-0 md:border-r border-[#CBD5E1] p-6 flex flex-col justify-between gap-6">
             <div>
-              <p className="text-xs font-medium text-[#1D4E89] mb-2">{publicCompany}</p>
+              <p className="text-xs font-medium text-accent mb-2">{publicCompany}</p>
               <h1 className="text-xl font-semibold text-[#111827] leading-snug mb-3">
                 {status.needsClaim
                   ? 'Initial System Setup'
